@@ -1,0 +1,101 @@
+name: AT-D578 static rigctld release
+
+# Builds self-contained (statically linked) rigctld/rigctl with the
+# AnyTone AT-D578UVIII backend for:
+#   - Debian 13 Trixie, 32-bit armhf (Raspberry Pi 5/4/3/Zero 2 W) — for DigiPi
+#   - Ubuntu 22.04 amd64 (runs on 22.04, 22.10 and newer; forward-compat glibc)
+#
+# Triggers:
+#   - push to the ci-atd578-release branch → build + verify + upload artifacts
+#     (NO public release — for inspection before publishing)
+#   - push a tag matching atd578-* → build + verify + publish a GitHub Release
+#   - manual "Run workflow" (workflow_dispatch) → build + verify + artifacts
+#
+# A build FAILS (and never reaches a release) if rigctld links libhamlib.so
+# or if the AT-D578 backend is missing from `rigctl -l`.
+
+on:
+  push:
+    branches: [ci-atd578-release]
+    tags: ['atd578-*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.suffix }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: armhf-trixie
+            image: arm32v7/debian:trixie-slim
+            platform: linux/arm/v7
+          - suffix: amd64-ubuntu2204
+            image: ubuntu:22.04
+            platform: linux/amd64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU (for armhf emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build static rigctld in ${{ matrix.image }}
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} \
+            -v "$PWD":/src -w /src \
+            ${{ matrix.image }} \
+            bash /src/.github/scripts/build-static-rigctld.sh ${{ matrix.suffix }}
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rigctld-atd578-${{ matrix.suffix }}
+          path: |
+            artifacts/*.tar.xz
+            artifacts/*.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Collect assets and build release notes
+        run: |
+          mkdir -p release
+          cp dl/*/*.tar.xz release/
+          cp dl/*/*.sha256 release/ 2>/dev/null || true
+          {
+            echo "## AnyTone AT-D578UVIII — self-contained (static) rigctld"
+            echo
+            echo "Statically linked \`rigctld\`/\`rigctl\` carrying the AT-D578UVIII"
+            echo "backend. No \`libhamlib.so\` required at runtime."
+            echo
+            echo "### Assets and SHA-256"
+            echo '```'
+            ( cd release && sha256sum *.tar.xz )
+            echo '```'
+          } > release/NOTES.md
+          echo "----- release/ -----"
+          ls -l release
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*.tar.xz
+            release/*.sha256
+          body_path: release/NOTES.md
+          fail_on_unmatched_files: true
