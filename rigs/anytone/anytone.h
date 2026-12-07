@@ -45,6 +45,8 @@
 #define TOK_TIMESLOT TOKEN_BACKEND(12)
 #define TOK_RADIOID TOKEN_BACKEND(13)
 #define TOK_RXGROUP TOKEN_BACKEND(14)
+#define TOK_ENCTYPE TOKEN_BACKEND(15)
+#define TOK_ENCRYPT TOKEN_BACKEND(16)
 
 // Generic "set setting" command (BT-01 cmd 0x08): 08 <id> <value> + 20 pad bytes.
 // The radio ACKs with 03 08 00 00 0B. IDs below are confirmed on a D578UV

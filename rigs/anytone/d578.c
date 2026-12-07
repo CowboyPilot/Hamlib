@@ -110,6 +110,14 @@ const struct confparams anytone_ext_levels[] =
         TOK_RXGROUP, "RXGROUP", "RX group list", "Index of the RX group list (read only)",
         NULL, RIG_CONF_INT, { .n = { 0, 255, 1 } }
     },
+    {
+        TOK_ENCTYPE, "ENCTYPE", "Encrypt type", "DMR encryption type: 0=AES 1=ARC4",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "AES", "ARC4", NULL } } }
+    },
+    {
+        TOK_ENCRYPT, "ENCRYPT", "Digi encrypt", "DMR encryption key index for the current type, 0=off",
+        NULL, RIG_CONF_INT, { .n = { 0, 255, 1 } }
+    },
     { RIG_CONF_END, NULL, }
 };
 

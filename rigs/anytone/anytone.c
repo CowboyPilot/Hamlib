@@ -429,7 +429,7 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 // as read-modify-write. Channel writes apply to the main VFO.
 // ---------------------------------------------------------------------------
 #define ANYTONE_REC_HEAD 20
-#define ANYTONE_REC_READ 0x24   // bytes of the record we read
+#define ANYTONE_REC_READ 0x40   // bytes of the record we read
 #define ANYTONE_CH_HEAD   0x03
 #define ANYTONE_CH_TXTONE 0x02
 #define ANYTONE_CH_TXFREQ 0x04  // data: TX freq, big-endian uint32, 10 Hz units
@@ -1493,6 +1493,11 @@ static const struct
     { TOK_TIMESLOT,   0x15, 0x21, 0, 0x01, 1 }, // TS1, TS2
     { TOK_RADIOID,    0x2C, 0x18, 0, 0xff, 249, 1 }, // index into Radio ID list
     { TOK_RXGROUP,    0x00, 0x1c, 0, 0xff, 0, 1 },   // read only (no BT-01 write)
+    // DMR encryption (radio with AES/ARC4 enabled). The key write goes to the
+    // AES slot rec[0x22] or the ARC4 slot rec[0x3f] depending on the type bit;
+    // 0 = encryption off. The radio picks the slot itself.
+    { TOK_ENCTYPE,    0x1A, 0x3d, 6, 0x01, 1 },    // AES, ARC4
+    { TOK_ENCRYPT,    0x19, 0x22, 0, 0xff, 255, 1 }, // key index, 0 = off
 };
 
 #define ANYTONE_N_CHAN_EXT (int)(sizeof(anytone_chan_ext) / sizeof(anytone_chan_ext[0]))
@@ -1551,8 +1556,13 @@ int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *va
 
     if (retval == RIG_OK)
     {
-        int v = (rec[anytone_chan_ext[i].rec_off] >> anytone_chan_ext[i].shift)
-                & anytone_chan_ext[i].mask;
+        int off = anytone_chan_ext[i].rec_off;
+        int v;
+
+        // ARC4 keeps its key in a separate slot
+        if (token == TOK_ENCRYPT && (rec[0x3d] & 0x40)) { off = 0x3f; }
+
+        v = (rec[off] >> anytone_chan_ext[i].shift) & anytone_chan_ext[i].mask;
 
         if (anytone_chan_ext[i].numeric) { val->f = (float)v; }
         else { val->i = v; }
