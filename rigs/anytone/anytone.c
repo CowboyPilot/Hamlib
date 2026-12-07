@@ -227,33 +227,182 @@ static int anytone_transaction(RIG *rig, unsigned char *cmd, int cmd_len,
 }
 
 // ---------------------------------------------------------------------------
-// anytone_send_button — send a button press+release via +ADATA framing
+// ADATA helpers (commode=1). Caller must hold p->mutex.
+//
+// Frames are "+ADATA:00,NNN\r\n" + NNN payload bytes + "\r\n" in both
+// directions. The radio ACKs our 1 s keepalive with payload 03 61 ..; such a
+// late ACK can land in front of the reply we want, so it is skipped.
 // ---------------------------------------------------------------------------
-static int anytone_send_button(RIG *rig, unsigned char key)
+static int anytone_adata_read(RIG *rig, unsigned char *payload, int maxlen)
 {
     hamlib_port_t *rp = RIGPORT(rig);
+    int tries;
 
-    unsigned char press[25] = {
-        0x2B, 0x41, 0x44, 0x41, 0x54, 0x41, 0x3A, 0x30,
-        0x30, 0x2C, 0x30, 0x30, 0x38, 0x0D, 0x0A,
-        0x41, 0x00, 0x01, 0x00, key, 0x00, 0x00, 0x06,
-        0x0D, 0x0A
-    };
+    for (tries = 0; tries < 4; tries++)
+    {
+        unsigned char hdr[15];
+        unsigned char buf[300];
+        int len, n;
 
-    unsigned char release[25] = {
-        0x2B, 0x41, 0x44, 0x41, 0x54, 0x41, 0x3A, 0x30,
-        0x30, 0x2C, 0x30, 0x30, 0x38, 0x0D, 0x0A,
-        0x41, 0x00, 0x00, 0x00, key, 0x00, 0x00, 0x06,
-        0x0D, 0x0A
-    };
+        n = read_block(rp, hdr, sizeof(hdr));
 
-    write_block(rp, press, sizeof(press));
-    hl_usleep(100 * 1000);
-    write_block(rp, release, sizeof(release));
-    hl_usleep(100 * 1000);
+        if (n != (int)sizeof(hdr))
+        {
+            return -RIG_ETIMEOUT;
+        }
+
+        if (memcmp(hdr, "+ADATA:", 7) != 0 || hdr[9] != ','
+                || hdr[10] < '0' || hdr[10] > '9'
+                || hdr[11] < '0' || hdr[11] > '9'
+                || hdr[12] < '0' || hdr[12] > '9')
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: bad ADATA header\n", __func__);
+            rig_flush(rp);
+            return -RIG_EPROTO;
+        }
+
+        len = (hdr[10] - '0') * 100 + (hdr[11] - '0') * 10 + (hdr[12] - '0');
+
+        if (len + 2 > (int)sizeof(buf))
+        {
+            rig_flush(rp);
+            return -RIG_EPROTO;
+        }
+
+        n = read_block(rp, buf, len + 2);
+
+        if (n != len + 2)
+        {
+            return -RIG_ETIMEOUT;
+        }
+
+        if (len >= 2 && buf[0] == 0x03 && buf[1] == 0x61)
+        {
+            continue;   // keepalive ACK
+        }
+
+        if (len > maxlen)
+        {
+            len = maxlen;
+        }
+
+        memcpy(payload, buf, len);
+        return len;
+    }
+
+    return -RIG_EPROTO;
+}
+
+static int anytone_adata_xfer(RIG *rig, const unsigned char *payload, int len,
+                              unsigned char *reply, int reply_max)
+{
+    hamlib_port_t *rp = RIGPORT(rig);
+    unsigned char frame[64];
+    int n;
+
+    if (len + 17 > (int)sizeof(frame))
+    {
+        return -RIG_EINTERNAL;
+    }
+
+    n = snprintf((char *)frame, sizeof(frame), "+ADATA:00,%03d\r\n", len);
+    memcpy(frame + n, payload, len);
+    n += len;
+    frame[n++] = '\r';
+    frame[n++] = '\n';
+
+    rig_flush(rp);
+    n = write_block(rp, frame, n);
+
+    if (n != RIG_OK || reply == NULL)
+    {
+        return n;
+    }
+
+    return anytone_adata_read(rig, reply, reply_max);
+}
+
+// Read radio data: 04 <sub> 00 00 00 00 -> reply starting 04 <sub>
+static int anytone_read_sub(RIG *rig, unsigned char sub, unsigned char *reply,
+                            int reply_max)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char cmd[6] = { 0x04, sub, 0x00, 0x00, 0x00, 0x00 };
+    int n, tries;
+
+    MUTEX_LOCK(&p->mutex);
+
+    for (tries = 0; tries < 2; tries++)
+    {
+        n = anytone_adata_xfer(rig, cmd, sizeof(cmd), reply, reply_max);
+
+        if (n >= 2 && reply[0] == 0x04 && reply[1] == sub)
+        {
+            break;
+        }
+
+        if (n >= 0)
+        {
+            n = -RIG_EPROTO;
+        }
+    }
+
+    MUTEX_UNLOCK(&p->mutex);
+
+    if (n < 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: read 0x%02x failed: %s\n", __func__, sub,
+                  rigerror(n));
+    }
+
+    return n;
+}
+
+// Change a radio setting the way the BT-01 menus do: 08 <id> <value> + 20 x 00.
+// The radio drops commands sent back-to-back, so wait for the ACK each time.
+static int anytone_set_setting(RIG *rig, unsigned char id, unsigned char value)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char cmd[23] = { 0x08, id, value };
+    unsigned char reply[16];
+    int n;
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: id=0x%02x value=%d\n", __func__, id,
+              value);
+
+    MUTEX_LOCK(&p->mutex);
+    n = anytone_adata_xfer(rig, cmd, sizeof(cmd), reply, sizeof(reply));
+    MUTEX_UNLOCK(&p->mutex);
+
+    if (n < 2 || reply[0] != 0x03 || reply[1] != 0x08)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: no ACK for setting 0x%02x\n", __func__, id);
+        return n < 0 ? n : -RIG_EPROTO;
+    }
 
     return RIG_OK;
 }
+
+static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
+{
+    int n = anytone_read_sub(rig, ANYTONE_READ_SETTINGS, sb, sb_max);
+
+    if (n < 0)
+    {
+        return n;
+    }
+
+    return n > ANYTONE_SB_MAXVOL ? RIG_OK : -RIG_EPROTO;
+}
+
+#define ANYTONE_REQUIRE_COMMODE(p) \
+    do { \
+        if (!(p)->commode) \
+        { \
+            rig_debug(RIG_DEBUG_ERR, "%s: requires -C commode=1\n", __func__); \
+            RETURNFUNC(-RIG_ENAVAIL); \
+        } \
+    } while (0)
 
 // ---------------------------------------------------------------------------
 // anytone_init
@@ -276,6 +425,8 @@ int anytone_init(RIG *rig)
         STATE(rig)->priv = p;
         p->vfo_curr = RIG_VFO_NONE;
         p->commode = 0;
+        p->spkmode = -1;
+        p->handspk = -1;
         pthread_mutex_init(&p->mutex, NULL);
     }
 
@@ -426,78 +577,251 @@ int anytone_close(RIG *rig)
 // ---------------------------------------------------------------------------
 int anytone_get_vfo(RIG *rig, vfo_t *vfo)
 {
-    int retval = RIG_OK;
     anytone_priv_data_t *p = STATE(rig)->priv;
-    unsigned char reply[512];
+    unsigned char sb[128];
+    int retval;
 
     ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
 
-    if (!p->commode)
+    retval = anytone_read_settings(rig, sb, sizeof(sb));
+
+    if (retval != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: requires -C commode=1\n", __func__);
-        RETURNFUNC(-RIG_ENAVAIL);
+        RETURNFUNC(retval);
     }
 
-    unsigned char cmd[23] = {
-        0x2B, 0x41, 0x44, 0x41, 0x54, 0x41, 0x3A, 0x30,
-        0x30, 0x2C, 0x30, 0x30, 0x36, 0x0D, 0x0A,
-        0x04, 0x05, 0x00, 0x00, 0x00, 0x00,
-        0x0D, 0x0A
-    };
-
-    MUTEX_LOCK(&p->mutex);
-    anytone_transaction(rig, cmd, sizeof(cmd), reply, sizeof(reply), 116);
-    MUTEX_UNLOCK(&p->mutex);
-
-    if (reply[113] == 0x9b)
-    {
-        *vfo = RIG_VFO_A;
-    }
-    else if (reply[113] == 0x9c)
-    {
-        *vfo = RIG_VFO_B;
-    }
-    else
-    {
-        *vfo = RIG_VFO_A;
-        rig_debug(RIG_DEBUG_ERR, "%s: unknown vfo byte=0x%02x\n", __func__,
-                  reply[113]);
-    }
-
+    *vfo = sb[ANYTONE_SB_MAINVFO] ? RIG_VFO_B : RIG_VFO_A;
     p->vfo_curr = *vfo;
+
+    RETURNFUNC(RIG_OK);
+}
+
+// ---------------------------------------------------------------------------
+// anytone_set_vfo — select main VFO with set-setting 0x19, requires commode=1
+// ---------------------------------------------------------------------------
+int anytone_set_vfo(RIG *rig, vfo_t vfo)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    int retval;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    if (vfo == RIG_VFO_CURR)
+    {
+        RETURNFUNC(RIG_OK);
+    }
+
+    if (vfo != RIG_VFO_A && vfo != RIG_VFO_B)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
+    retval = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, vfo == RIG_VFO_B);
+
+    if (retval == RIG_OK)
+    {
+        p->vfo_curr = vfo;
+    }
 
     RETURNFUNC(retval);
 }
 
 // ---------------------------------------------------------------------------
-// anytone_set_vfo — toggle VFO via Sub A/B button press, requires commode=1
+// anytone_set_level / anytone_get_level — requires commode=1
+//
+// RIG_LEVEL_AF : the radio's "Max Vol level" (Indoor, 1..8). In COM MODE the
+//                volume knobs are ignored and this is what sets loudness.
+// RIG_LEVEL_SQL: analog squelch level (Off, 1..5) per VFO. The radio only
+//                sets squelch on the main VFO, so another VFO is briefly
+//                selected and then restored.
 // ---------------------------------------------------------------------------
-int anytone_set_vfo(RIG *rig, vfo_t vfo)
+int anytone_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
-    vfo_t curr_vfo;
+    unsigned char sb[128];
+    int retval, v;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    switch (level)
+    {
+    case RIG_LEVEL_AF:
+        v = (int)(val.f * ANYTONE_MAXVOL_MAX + 0.5f);
+        v = v < 0 ? 0 : v > ANYTONE_MAXVOL_MAX ? ANYTONE_MAXVOL_MAX : v;
+        RETURNFUNC(anytone_set_setting(rig, ANYTONE_SET_MAXVOL, v));
+
+    case RIG_LEVEL_SQL:
+    {
+        vfo_t main_vfo;
+
+        v = (int)(val.f * ANYTONE_SQL_MAX + 0.5f);
+        v = v < 0 ? 0 : v > ANYTONE_SQL_MAX ? ANYTONE_SQL_MAX : v;
+
+        retval = anytone_read_settings(rig, sb, sizeof(sb));
+
+        if (retval != RIG_OK)
+        {
+            RETURNFUNC(retval);
+        }
+
+        main_vfo = sb[ANYTONE_SB_MAINVFO] ? RIG_VFO_B : RIG_VFO_A;
+
+        if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE || vfo == main_vfo)
+        {
+            RETURNFUNC(anytone_set_setting(rig, ANYTONE_SET_ANASQL, v));
+        }
+
+        if (vfo != RIG_VFO_A && vfo != RIG_VFO_B)
+        {
+            RETURNFUNC(-RIG_EINVAL);
+        }
+
+        retval = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, vfo == RIG_VFO_B);
+
+        if (retval == RIG_OK)
+        {
+            retval = anytone_set_setting(rig, ANYTONE_SET_ANASQL, v);
+        }
+
+        // always try to put the main VFO back
+        int r2 = anytone_set_setting(rig, ANYTONE_SET_MAINVFO,
+                                     main_vfo == RIG_VFO_B);
+        RETURNFUNC(retval != RIG_OK ? retval : r2);
+    }
+
+    default:
+        RETURNFUNC(-RIG_EINVAL);
+    }
+}
+
+int anytone_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char sb[128];
+    int retval;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    if (level != RIG_LEVEL_AF && level != RIG_LEVEL_SQL)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
+    retval = anytone_read_settings(rig, sb, sizeof(sb));
+
+    if (retval != RIG_OK)
+    {
+        RETURNFUNC(retval);
+    }
+
+    if (level == RIG_LEVEL_AF)
+    {
+        val->f = (float)sb[ANYTONE_SB_MAXVOL] / ANYTONE_MAXVOL_MAX;
+    }
+    else
+    {
+        if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE)
+        {
+            vfo = sb[ANYTONE_SB_MAINVFO] ? RIG_VFO_B : RIG_VFO_A;
+        }
+
+        val->f = (float)sb[vfo == RIG_VFO_B ? ANYTONE_SB_SQL_B : ANYTONE_SB_SQL_A]
+                 / ANYTONE_SQL_MAX;
+    }
+
+    RETURNFUNC(RIG_OK);
+}
+
+// ---------------------------------------------------------------------------
+// anytone_set_ext_parm / anytone_get_ext_parm — speaker routing, commode=1
+//
+// SPKMODE: 0=mic speaker 1=radio speaker 2=both
+// HANDSPK: band heard on the mic speaker, 0=main 1=sub
+// The radio does not report these back, so get returns the last value set.
+// ---------------------------------------------------------------------------
+int anytone_set_ext_parm(RIG *rig, hamlib_token_t token, value_t val)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    int retval;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    switch (token)
+    {
+    case TOK_SPKMODE:
+        if (val.i < 0 || val.i > 2) { RETURNFUNC(-RIG_EINVAL); }
+
+        retval = anytone_set_setting(rig, ANYTONE_SET_SPKMODE, val.i);
+
+        if (retval == RIG_OK) { p->spkmode = val.i; }
+
+        RETURNFUNC(retval);
+
+    case TOK_HANDSPK:
+        if (val.i < 0 || val.i > 1) { RETURNFUNC(-RIG_EINVAL); }
+
+        retval = anytone_set_setting(rig, ANYTONE_SET_HANDSPK, val.i);
+
+        if (retval == RIG_OK) { p->handspk = val.i; }
+
+        RETURNFUNC(retval);
+
+    default:
+        RETURNFUNC(-RIG_EINVAL);
+    }
+}
+
+int anytone_get_ext_parm(RIG *rig, hamlib_token_t token, value_t *val)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    int v;
 
     ENTERFUNC;
 
-    if (!p->commode)
+    switch (token)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: requires -C commode=1\n", __func__);
+    case TOK_SPKMODE: v = p->spkmode; break;
+
+    case TOK_HANDSPK: v = p->handspk; break;
+
+    default: RETURNFUNC(-RIG_EINVAL);
+    }
+
+    if (v < 0)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: not set yet in this session\n", __func__);
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    anytone_get_vfo(rig, &curr_vfo);
+    val->i = v;
+    RETURNFUNC(RIG_OK);
+}
 
-    if (curr_vfo == vfo)
+// ---------------------------------------------------------------------------
+// anytone_get_dcd — squelch open/busy from status read 0x5E, commode=1
+// ---------------------------------------------------------------------------
+int anytone_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char r[64];
+    int n;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    n = anytone_read_sub(rig, ANYTONE_READ_STATUS, r, sizeof(r));
+
+    if (n < 5)
     {
-        RETURNFUNC(RIG_OK);
+        RETURNFUNC(n < 0 ? n : -RIG_EPROTO);
     }
 
-    MUTEX_LOCK(&p->mutex);
-    anytone_send_button(rig, ANYTONE_KEY_SUBAB);
-    MUTEX_UNLOCK(&p->mutex);
-
-    p->vfo_curr = vfo;
-
+    *dcd = (r[4] & 0x20) ? RIG_DCD_ON : RIG_DCD_OFF;
     RETURNFUNC(RIG_OK);
 }
 
@@ -747,32 +1071,38 @@ int anytone_set_clock(RIG *rig, int year, int month, int day,
 }
 
 // ---------------------------------------------------------------------------
-// anytone_get_clock — requires commode=1
+// anytone_get_clock — read 0x51, requires commode=1
 //
-// Not yet confirmed by probe. Command 0x58 (same len==6 check as 0x55) is
-// the most likely getter candidate but returned only a 5-byte ACK during
-// probing (possibly because the zero payload was invalid). Needs testing
-// with the radio to confirm the response format.
+// Reply: 04 51 HH MM SS 00 YYlo YYhi MM DD .. (binary, year little-endian)
 // ---------------------------------------------------------------------------
 int anytone_get_clock(RIG *rig, int *year, int *month, int *day,
                       int *hour, int *min, int *sec, double *msec,
                       int *utc_offset)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char r[64];
+    int n;
 
     ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
 
-    if (!p->commode)
+    n = anytone_read_sub(rig, ANYTONE_READ_CLOCK, r, sizeof(r));
+
+    if (n < 10)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: requires -C commode=1\n", __func__);
-        RETURNFUNC(-RIG_ENAVAIL);
+        RETURNFUNC(n < 0 ? n : -RIG_EPROTO);
     }
 
-    rig_debug(RIG_DEBUG_WARN,
-              "%s: get_clock not yet confirmed — command 0x58 needs radio testing\n",
-              __func__);
+    *hour = r[2];
+    *min = r[3];
+    *sec = r[4];
+    *year = r[6] | (r[7] << 8);
+    *month = r[8];
+    *day = r[9];
+    *msec = 0;
+    *utc_offset = 0;
 
-    RETURNFUNC(-RIG_ENIMPL);
+    RETURNFUNC(RIG_OK);
 }
 
 // ---------------------------------------------------------------------------

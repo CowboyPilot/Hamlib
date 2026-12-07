@@ -45,6 +45,20 @@ const struct confparams anytone_cfg_params[] =
     { RIG_CONF_END, NULL, }
 };
 
+// Speaker routing (commode=1). rigctl: P SPKMODE 2 / P HANDSPK 0
+const struct confparams anytone_ext_parms[] =
+{
+    {
+        TOK_SPKMODE, "SPKMODE", "Speaker mode", "Speaker: 0=Mic 1=Radio 2=Both",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Mic", "Radio", "Both", NULL } } }
+    },
+    {
+        TOK_HANDSPK, "HANDSPK", "Mic speaker band", "Band on mic speaker: 0=Main 1=Sub",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Main", "Sub", NULL } } }
+    },
+    { RIG_CONF_END, NULL, }
+};
+
 // ---------------------------------------------------------------------------
 // Rig 37001 — AT-D578UVIII
 //
@@ -61,7 +75,7 @@ struct rig_caps anytone_d578_caps =
     .status             =  RIG_STATUS_BETA,
     .rig_type           =  RIG_TYPE_TRANSCEIVER,
     .ptt_type           =  RIG_PTT_RIG,
-    .dcd_type           =  RIG_DCD_NONE,
+    .dcd_type           =  RIG_DCD_RIG,
     .port_type          =  RIG_PORT_SERIAL,
     .serial_rate_min    =  115200,
     .serial_rate_max    =  115200,
@@ -74,7 +88,14 @@ struct rig_caps anytone_d578_caps =
     .timeout            =  1000,
     .retry              =  3,
 
-    .level_gran         =  {},
+    .has_get_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL,
+    .has_set_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL,
+    .level_gran         =
+    {
+        [LVL_AF]  = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 8 } },
+        [LVL_SQL] = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 5 } },
+    },
+    .extparms           =  anytone_ext_parms,
     .parm_gran          =  {},
     .ctcss_list         =  NULL,
     .dcs_list           =  NULL,
@@ -114,6 +135,12 @@ struct rig_caps anytone_d578_caps =
 
     .set_freq           =  anytone_set_freq,
     .get_freq           =  anytone_get_freq,
+
+    .set_level          =  anytone_set_level,
+    .get_level          =  anytone_get_level,
+    .set_ext_parm       =  anytone_set_ext_parm,
+    .get_ext_parm       =  anytone_get_ext_parm,
+    .get_dcd            =  anytone_get_dcd,
 
     .set_clock          =  anytone_set_clock,
     .get_clock          =  anytone_get_clock,

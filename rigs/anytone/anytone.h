@@ -27,14 +27,40 @@
 #include "hamlib/rig.h"
 #include "token.h"
 
-#define BACKEND_VER "20260629"
+#define BACKEND_VER "20261207"
 
 #define ANYTONE_RESPSZ 64
 
 #define TOK_COMMODE TOKEN_BACKEND(1)
+#define TOK_SPKMODE TOKEN_BACKEND(2)
+#define TOK_HANDSPK TOKEN_BACKEND(3)
+
+// Generic "set setting" command (BT-01 cmd 0x08): 08 <id> <value> + 20 pad bytes.
+// The radio ACKs with 03 08 00 00 0B. IDs below are confirmed on a D578UV
+// (fw 1.22) with BT-01 fw 1.03.
+#define ANYTONE_SET_SPKMODE   0x0A  // 0=mic speaker 1=radio speaker 2=both
+#define ANYTONE_SET_HANDSPK   0x0B  // band on the mic speaker: 0=main 1=sub
+#define ANYTONE_SET_MAXVOL    0x10  // 0=Indoor, 1..8=level 1..8
+#define ANYTONE_SET_MAINVFO   0x19  // 0=A 1=B
+#define ANYTONE_SET_ANASQL    0x1E  // analog squelch of the main VFO, 0=off 1..5
+
+// Read sub-IDs (04 <sub> 00 00 00 00)
+#define ANYTONE_READ_SETTINGS 0x05  // 99-byte settings block
+#define ANYTONE_READ_CLOCK    0x51
+#define ANYTONE_READ_STATUS   0x5E
+
+// Byte offsets in the 0x05 settings block (payload index, incl. 04 05 header)
+#define ANYTONE_SB_SQL_A      11
+#define ANYTONE_SB_SQL_B      12
+#define ANYTONE_SB_MAINVFO    37
+#define ANYTONE_SB_MAXVOL     49
+
+#define ANYTONE_SQL_MAX       5
+#define ANYTONE_MAXVOL_MAX    8
 
 extern struct rig_caps anytone_d578_caps;
 extern const struct confparams anytone_cfg_params[];
+extern const struct confparams anytone_ext_parms[];
 
 #include <pthread.h>
 #define MUTEX(var) static pthread_mutex_t var = PTHREAD_MUTEX_INITIALIZER
@@ -64,6 +90,8 @@ typedef struct _anytone_priv_data
     vfo_t         vfo_curr;
     volatile int  runflag;
     int           commode;
+    int           spkmode;   // last value sent, -1 = unknown (radio can't report it)
+    int           handspk;   // last value sent, -1 = unknown
     char          buf[64];
     pthread_mutex_t mutex;
     pthread_t     thread_id;
@@ -87,6 +115,14 @@ extern int anytone_get_vfo(RIG *rig, vfo_t *vfo);
 
 extern int anytone_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
 extern int anytone_get_freq(RIG *rig, vfo_t vfo, freq_t *freq);
+
+extern int anytone_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
+extern int anytone_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);
+
+extern int anytone_set_ext_parm(RIG *rig, hamlib_token_t token, value_t val);
+extern int anytone_get_ext_parm(RIG *rig, hamlib_token_t token, value_t *val);
+
+extern int anytone_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd);
 
 extern int anytone_set_clock(RIG *rig, int year, int month, int day,
                              int hour, int min, int sec, double msec,
