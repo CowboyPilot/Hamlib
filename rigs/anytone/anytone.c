@@ -953,9 +953,9 @@ int anytone_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 }
 
 // ---------------------------------------------------------------------------
-// anytone_set_freq — requires commode=1
+// anytone_write_freq — 0x2F block write. Only reliable on the main VFO.
 // ---------------------------------------------------------------------------
-int anytone_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
+static int anytone_write_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
 
@@ -1015,6 +1015,57 @@ int anytone_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     MUTEX_UNLOCK(&p->mutex);
 
     RETURNFUNC(RIG_OK);
+}
+
+// ---------------------------------------------------------------------------
+// anytone_set_freq — requires commode=1
+//
+// Writing the non-main VFO was seen to land a wrong frequency (70 MHz), so
+// make the target VFO main for the write and then restore the main VFO.
+// ---------------------------------------------------------------------------
+int anytone_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char sb[128];
+    vfo_t main_vfo;
+    int retval, r2;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    retval = anytone_read_settings(rig, sb, sizeof(sb));
+
+    if (retval != RIG_OK)
+    {
+        RETURNFUNC(retval);
+    }
+
+    main_vfo = sb[ANYTONE_SB_MAINVFO] ? RIG_VFO_B : RIG_VFO_A;
+
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE)
+    {
+        vfo = main_vfo;
+    }
+
+    if (vfo != RIG_VFO_A && vfo != RIG_VFO_B)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
+    if (vfo == main_vfo)
+    {
+        RETURNFUNC(anytone_write_freq(rig, vfo, freq));
+    }
+
+    retval = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, vfo == RIG_VFO_B);
+
+    if (retval == RIG_OK)
+    {
+        retval = anytone_write_freq(rig, vfo, freq);
+    }
+
+    r2 = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, main_vfo == RIG_VFO_B);
+    RETURNFUNC(retval != RIG_OK ? retval : r2);
 }
 
 // ---------------------------------------------------------------------------
