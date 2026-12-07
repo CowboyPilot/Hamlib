@@ -23,6 +23,7 @@
 
 #include "anytone.h"
 #include "idx_builtin.h"
+#include "tones.h"
 
 #define D578_VFO (RIG_VFO_A|RIG_VFO_B)
 #define D578_MODES (RIG_MODE_FM|RIG_MODE_AM)
@@ -66,6 +67,20 @@ const struct confparams anytone_ext_parms[] =
     { RIG_CONF_END, NULL, }
 };
 
+// Per-channel (per-VFO) extras, commode=1. rigctl: L BCL 2 / L TXPROHIBIT 1
+const struct confparams anytone_ext_levels[] =
+{
+    {
+        TOK_BCL, "BCL", "Busy lock", "Busy lock: 0=Off 1=Different CDT 2=Channel free",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Off", "DiffCDT", "ChanFree", NULL } } }
+    },
+    {
+        TOK_TXPROHIBIT, "TXPROHIBIT", "TX prohibit", "Block transmit on this channel",
+        NULL, RIG_CONF_CHECKBUTTON, { }
+    },
+    { RIG_CONF_END, NULL, }
+};
+
 // ---------------------------------------------------------------------------
 // Rig 37001 — AT-D578UVIII
 //
@@ -104,9 +119,10 @@ struct rig_caps anytone_d578_caps =
         [LVL_RFPOWER] = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 3 } },
     },
     .extparms           =  anytone_ext_parms,
+    .extlevels          =  anytone_ext_levels,
     .parm_gran          =  {},
     .ctcss_list         =  anytone_ctcss_list,
-    .dcs_list           =  NULL,
+    .dcs_list           =  common_dcs_list,
     .targetable_vfo     =  RIG_TARGETABLE_NONE,
     .transceive         =  0,
 
@@ -159,6 +175,15 @@ struct rig_caps anytone_d578_caps =
     .get_rptr_offs      =  anytone_get_rptr_offs,
     .set_ctcss_tone     =  anytone_set_ctcss_tone,
     .get_ctcss_tone     =  anytone_get_ctcss_tone,
+
+    .set_ctcss_sql      =  anytone_set_ctcss_sql,
+    .get_ctcss_sql      =  anytone_get_ctcss_sql,
+    .set_dcs_code       =  anytone_set_dcs_code,
+    .get_dcs_code       =  anytone_get_dcs_code,
+    .set_dcs_sql        =  anytone_set_dcs_sql,
+    .get_dcs_sql        =  anytone_get_dcs_sql,
+    .set_ext_level      =  anytone_set_ext_level,
+    .get_ext_level      =  anytone_get_ext_level,
 
     .set_level          =  anytone_set_level,
     .get_level          =  anytone_get_level,

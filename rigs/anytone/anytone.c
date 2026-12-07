@@ -415,7 +415,11 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 //   [0..3]  RX freq, BCD, 10 Hz units      [4..7] TX offset, BCD, 10 Hz units
 //   [8]     b0-1 ch type, b2-3 power (L/M/H/T), b4 wide, b6-7 shift (0/+/-)
 //   [9]     b2-3 TX tone type (0 off, 1 CTCSS, 2 DCS)
-//   [10]    TX CTCSS index
+//   [9]     b0-1 RX tone type, b5 TX prohibit
+//   [10]    TX CTCSS index     [11] RX CTCSS index
+//   [12..13] TX DCS code, [14..15] RX DCS code (LE16, octal value, e.g. 023 = 19)
+//   [0x19]  b4-7 squelch mode (radio sets it from the RX tone itself)
+//   [0x1a]  b0-3 busy lock
 // Offset/shift are not taken from a head write; the radio derives them from
 // an absolute TX frequency sent with field 0x04.
 // Writes go through 2F <field> <value> <20 bytes>. Field 0x03 takes the whole
@@ -423,9 +427,13 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 // as read-modify-write. Channel writes apply to the main VFO.
 // ---------------------------------------------------------------------------
 #define ANYTONE_REC_HEAD 20
+#define ANYTONE_REC_READ 0x1c   // bytes of the record we read
 #define ANYTONE_CH_HEAD   0x03
 #define ANYTONE_CH_TXTONE 0x02
 #define ANYTONE_CH_TXFREQ 0x04  // data: TX freq, big-endian uint32, 10 Hz units
+#define ANYTONE_CH_RXTONE 0x16  // like TXTONE, for decode
+#define ANYTONE_CH_BCL    0x1F  // busy lock: 0 off, 1 different CDT, 2 channel free
+#define ANYTONE_CH_TXPROH 0x20  // TX prohibit 0/1
 #define ANYTONE_CH_POWER  0x18
 #define ANYTONE_CH_WIDE   0x1C
 
@@ -452,7 +460,7 @@ static int anytone_read_record(RIG *rig, vfo_t vfo, unsigned char *rec)
     {
         n = anytone_adata_xfer(rig, cmd, sizeof(cmd), r, sizeof(r));
 
-        if (n >= 2 + ANYTONE_REC_HEAD && r[0] == 0x04 && r[1] == sub)
+        if (n >= 2 + ANYTONE_REC_READ && r[0] == 0x04 && r[1] == sub)
         {
             break;
         }
@@ -469,7 +477,7 @@ static int anytone_read_record(RIG *rig, vfo_t vfo, unsigned char *rec)
         return n;
     }
 
-    memcpy(rec, r + 2, ANYTONE_REC_HEAD);
+    memcpy(rec, r + 2, ANYTONE_REC_READ);
     return RIG_OK;
 }
 
@@ -501,12 +509,35 @@ static int anytone_chan_write(RIG *rig, unsigned char field, unsigned char value
 
 // What to change in a VFO's channel
 enum anytone_chop { CHOP_FREQ, CHOP_SHIFT, CHOP_OFFS, CHOP_TONE, CHOP_POWER,
-                    CHOP_WIDE };
+                    CHOP_WIDE, CHOP_RXTONE, CHOP_DCS, CHOP_RXDCS, CHOP_BCL,
+                    CHOP_TXPROH };
+
+// Hamlib DCS codes are written with octal digits (23 means 023)
+static int anytone_dcs_to_raw(unsigned int code)
+{
+    unsigned int raw = 0, mul = 1;
+
+    while (code)
+    {
+        if (code % 10 > 7) { return -1; }
+
+        raw += (code % 10) * mul;
+        mul *= 8;
+        code /= 10;
+    }
+
+    return (int)raw;
+}
+
+static tone_t anytone_raw_to_dcs(unsigned int raw)
+{
+    return (tone_t)((raw >> 6 & 7) * 100 + (raw >> 3 & 7) * 10 + (raw & 7));
+}
 
 static int anytone_chan_apply(RIG *rig, vfo_t vfo, enum anytone_chop op,
                               long long arg)
 {
-    unsigned char rec[ANYTONE_REC_HEAD];
+    unsigned char rec[ANYTONE_REC_READ];
     unsigned char data[2] = { 0, 0 };
     int retval, i;
 
@@ -518,10 +549,20 @@ static int anytone_chan_apply(RIG *rig, vfo_t vfo, enum anytone_chop op,
     case CHOP_WIDE:
         return anytone_chan_write(rig, ANYTONE_CH_WIDE, arg ? 1 : 0, NULL, 0);
 
+    case CHOP_BCL:
+        return anytone_chan_write(rig, ANYTONE_CH_BCL, (unsigned char)arg, NULL, 0);
+
+    case CHOP_TXPROH:
+        return anytone_chan_write(rig, ANYTONE_CH_TXPROH, arg ? 1 : 0, NULL, 0);
+
     case CHOP_TONE:
+    case CHOP_RXTONE:
+    {
+        unsigned char field = op == CHOP_TONE ? ANYTONE_CH_TXTONE : ANYTONE_CH_RXTONE;
+
         if (arg == 0)
         {
-            return anytone_chan_write(rig, ANYTONE_CH_TXTONE, 0, data, 2);
+            return anytone_chan_write(rig, field, 0, data, 2);
         }
 
         for (i = 0; anytone_ctcss_list[i] != 0; i++)
@@ -532,7 +573,28 @@ static int anytone_chan_apply(RIG *rig, vfo_t vfo, enum anytone_chop op,
         if (anytone_ctcss_list[i] == 0) { return -RIG_EINVAL; }
 
         data[0] = (unsigned char)i;
-        return anytone_chan_write(rig, ANYTONE_CH_TXTONE, 1, data, 2);
+        return anytone_chan_write(rig, field, 1, data, 2);
+    }
+
+    case CHOP_DCS:
+    case CHOP_RXDCS:
+    {
+        unsigned char field = op == CHOP_DCS ? ANYTONE_CH_TXTONE : ANYTONE_CH_RXTONE;
+        int raw;
+
+        if (arg == 0)
+        {
+            return anytone_chan_write(rig, field, 0, data, 2);
+        }
+
+        raw = anytone_dcs_to_raw((unsigned int)arg);
+
+        if (raw <= 0 || raw > 0x1ff) { return -RIG_EINVAL; }
+
+        data[0] = (raw >> 8) & 0xff;
+        data[1] = raw & 0xff;
+        return anytone_chan_write(rig, field, 2, data, 2);
+    }
 
     default:
         break;
@@ -593,7 +655,7 @@ static int anytone_chan_apply(RIG *rig, vfo_t vfo, enum anytone_chop op,
         return -RIG_EINTERNAL;
     }
 
-    return anytone_chan_write(rig, ANYTONE_CH_HEAD, 0, rec, sizeof(rec));
+    return anytone_chan_write(rig, ANYTONE_CH_HEAD, 0, rec, ANYTONE_REC_HEAD);
 }
 
 // Apply a channel change to vfo, making it the main VFO for the write if
@@ -985,7 +1047,7 @@ int anytone_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
     if (level == RIG_LEVEL_RFPOWER)
     {
-        unsigned char rec[ANYTONE_REC_HEAD];
+        unsigned char rec[ANYTONE_REC_READ];
 
         retval = anytone_chan_get(rig, vfo, rec);
 
@@ -1192,7 +1254,7 @@ int anytone_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 int anytone_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
-    unsigned char rec[ANYTONE_REC_HEAD];
+    unsigned char rec[ANYTONE_REC_READ];
     int retval;
 
     ENTERFUNC;
@@ -1221,7 +1283,7 @@ int anytone_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 int anytone_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *shift)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
-    unsigned char rec[ANYTONE_REC_HEAD];
+    unsigned char rec[ANYTONE_REC_READ];
     int retval;
 
     ENTERFUNC;
@@ -1269,7 +1331,7 @@ int anytone_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t shift)
 int anytone_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *offs)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
-    unsigned char rec[ANYTONE_REC_HEAD];
+    unsigned char rec[ANYTONE_REC_READ];
     int retval;
 
     ENTERFUNC;
@@ -1300,7 +1362,7 @@ int anytone_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t offs)
 int anytone_get_ctcss_tone(RIG *rig, vfo_t vfo, tone_t *tone)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
-    unsigned char rec[ANYTONE_REC_HEAD];
+    unsigned char rec[ANYTONE_REC_READ];
     int retval;
 
     ENTERFUNC;
@@ -1329,11 +1391,139 @@ int anytone_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone)
     RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_TONE, tone));
 }
 
+// Tone getters: which = 0 TX CTCSS, 1 RX CTCSS, 2 TX DCS, 3 RX DCS
+static int anytone_get_tone(RIG *rig, vfo_t vfo, int which, tone_t *tone)
+{
+    unsigned char rec[ANYTONE_REC_READ];
+    int retval, type, n;
+
+    retval = anytone_chan_get(rig, vfo, rec);
+
+    if (retval != RIG_OK) { return retval; }
+
+    type = (which & 1) ? (rec[9] & 3) : ((rec[9] >> 2) & 3);
+    n = (int)(sizeof(anytone_ctcss_list) / sizeof(anytone_ctcss_list[0])) - 1;
+    *tone = 0;
+
+    if (which < 2 && type == 1)
+    {
+        int idx = rec[(which & 1) ? 11 : 10];
+
+        if (idx < n) { *tone = anytone_ctcss_list[idx]; }
+    }
+    else if (which >= 2 && type == 2)
+    {
+        int o = (which & 1) ? 14 : 12;
+
+        *tone = anytone_raw_to_dcs(rec[o] | (rec[o + 1] << 8));
+    }
+
+    return RIG_OK;
+}
+
+int anytone_get_ctcss_sql(RIG *rig, vfo_t vfo, tone_t *tone)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+    RETURNFUNC(anytone_get_tone(rig, vfo, 1, tone));
+}
+
+int anytone_set_ctcss_sql(RIG *rig, vfo_t vfo, tone_t tone)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+    RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_RXTONE, tone));
+}
+
+int anytone_get_dcs_code(RIG *rig, vfo_t vfo, tone_t *code)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+    RETURNFUNC(anytone_get_tone(rig, vfo, 2, code));
+}
+
+int anytone_set_dcs_code(RIG *rig, vfo_t vfo, tone_t code)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+    RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_DCS, code));
+}
+
+int anytone_get_dcs_sql(RIG *rig, vfo_t vfo, tone_t *code)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+    RETURNFUNC(anytone_get_tone(rig, vfo, 3, code));
+}
+
+int anytone_set_dcs_sql(RIG *rig, vfo_t vfo, tone_t code)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+    RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_RXDCS, code));
+}
+
+// Per-channel extras: BCL (0 off, 1 different CDT, 2 channel free), TXPROHIBIT
+int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    switch (token)
+    {
+    case TOK_BCL:
+        if (val.i < 0 || val.i > 2) { RETURNFUNC(-RIG_EINVAL); }
+
+        RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_BCL, val.i));
+
+    case TOK_TXPROHIBIT:
+        RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_TXPROH, val.i ? 1 : 0));
+
+    default:
+        RETURNFUNC(-RIG_EINVAL);
+    }
+}
+
+int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *val)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char rec[ANYTONE_REC_READ];
+    int retval;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    if (token != TOK_BCL && token != TOK_TXPROHIBIT) { RETURNFUNC(-RIG_EINVAL); }
+
+    retval = anytone_chan_get(rig, vfo, rec);
+
+    if (retval == RIG_OK)
+    {
+        val->i = token == TOK_BCL ? (rec[0x1a] & 0x0f) : ((rec[9] >> 5) & 1);
+    }
+
+    RETURNFUNC(retval);
+}
+
 // FM only; passband selects wide (25 kHz) or narrow (12.5 kHz)
 int anytone_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
-    unsigned char rec[ANYTONE_REC_HEAD];
+    unsigned char rec[ANYTONE_REC_READ];
     int retval;
 
     ENTERFUNC;

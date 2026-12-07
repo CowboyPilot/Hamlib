@@ -35,6 +35,8 @@
 #define TOK_SPKMODE TOKEN_BACKEND(2)
 #define TOK_HANDSPK TOKEN_BACKEND(3)
 #define TOK_CLOCKSYNC TOKEN_BACKEND(4)
+#define TOK_BCL TOKEN_BACKEND(5)
+#define TOK_TXPROHIBIT TOKEN_BACKEND(6)
 
 // Generic "set setting" command (BT-01 cmd 0x08): 08 <id> <value> + 20 pad bytes.
 // The radio ACKs with 03 08 00 00 0B. IDs below are confirmed on a D578UV
@@ -62,6 +64,7 @@
 extern struct rig_caps anytone_d578_caps;
 extern const struct confparams anytone_cfg_params[];
 extern const struct confparams anytone_ext_parms[];
+extern const struct confparams anytone_ext_levels[];
 
 #include <pthread.h>
 #define MUTEX(var) static pthread_mutex_t var = PTHREAD_MUTEX_INITIALIZER
@@ -128,6 +131,14 @@ extern int anytone_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *offs);
 extern int anytone_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone);
 extern int anytone_get_ctcss_tone(RIG *rig, vfo_t vfo, tone_t *tone);
 extern tone_t anytone_ctcss_list[];
+extern int anytone_set_ctcss_sql(RIG *rig, vfo_t vfo, tone_t tone);
+extern int anytone_get_ctcss_sql(RIG *rig, vfo_t vfo, tone_t *tone);
+extern int anytone_set_dcs_code(RIG *rig, vfo_t vfo, tone_t code);
+extern int anytone_get_dcs_code(RIG *rig, vfo_t vfo, tone_t *code);
+extern int anytone_set_dcs_sql(RIG *rig, vfo_t vfo, tone_t code);
+extern int anytone_get_dcs_sql(RIG *rig, vfo_t vfo, tone_t *code);
+extern int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val);
+extern int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *val);
 
 extern int anytone_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
 extern int anytone_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);
