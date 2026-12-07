@@ -67,7 +67,7 @@ const struct confparams anytone_ext_parms[] =
     { RIG_CONF_END, NULL, }
 };
 
-// Per-channel (per-VFO) extras, commode=1. rigctl: L BCL 2 / L TXPROHIBIT 1
+// Per-channel (per-VFO) extras, commode=1. rigctl: L VFOA BCL 2, L VFOA SQLMODE 1
 const struct confparams anytone_ext_levels[] =
 {
     {
@@ -77,6 +77,18 @@ const struct confparams anytone_ext_levels[] =
     {
         TOK_TXPROHIBIT, "TXPROHIBIT", "TX prohibit", "Block transmit on this channel",
         NULL, RIG_CONF_CHECKBUTTON, { }
+    },
+    {
+        TOK_TALKAROUND, "TALKAROUND", "Talk around", "Transmit on the RX frequency",
+        NULL, RIG_CONF_CHECKBUTTON, { }
+    },
+    {
+        TOK_OPTSIG, "OPTSIG", "Optional signal", "0=Off 1=DTMF 2=2Tone 3=5Tone",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Off", "DTMF", "2Tone", "5Tone", NULL } } }
+    },
+    {
+        TOK_SQLMODE, "SQLMODE", "Squelch mode", "0=SQ 1=CDT 2=TON 3=C&T 4=C|T",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "SQ", "CDT", "TON", "C&T", "C|T", NULL } } }
     },
     { RIG_CONF_END, NULL, }
 };

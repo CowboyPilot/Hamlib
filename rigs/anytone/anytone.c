@@ -415,11 +415,11 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 //   [0..3]  RX freq, BCD, 10 Hz units      [4..7] TX offset, BCD, 10 Hz units
 //   [8]     b0-1 ch type, b2-3 power (L/M/H/T), b4 wide, b6-7 shift (0/+/-)
 //   [9]     b2-3 TX tone type (0 off, 1 CTCSS, 2 DCS)
-//   [9]     b0-1 RX tone type, b5 TX prohibit
+//   [9]     b0-1 RX tone type, b5 TX prohibit, b7 talk around
 //   [10]    TX CTCSS index     [11] RX CTCSS index
 //   [12..13] TX DCS code, [14..15] RX DCS code (LE16, octal value, e.g. 023 = 19)
 //   [0x19]  b4-7 squelch mode (radio sets it from the RX tone itself)
-//   [0x1a]  b0-3 busy lock
+//   [0x1a]  b0-3 busy lock, b4-7 optional signal
 // Offset/shift are not taken from a head write; the radio derives them from
 // an absolute TX frequency sent with field 0x04.
 // Writes go through 2F <field> <value> <20 bytes>. Field 0x03 takes the whole
@@ -432,8 +432,6 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 #define ANYTONE_CH_TXTONE 0x02
 #define ANYTONE_CH_TXFREQ 0x04  // data: TX freq, big-endian uint32, 10 Hz units
 #define ANYTONE_CH_RXTONE 0x16  // like TXTONE, for decode
-#define ANYTONE_CH_BCL    0x1F  // busy lock: 0 off, 1 different CDT, 2 channel free
-#define ANYTONE_CH_TXPROH 0x20  // TX prohibit 0/1
 #define ANYTONE_CH_POWER  0x18
 #define ANYTONE_CH_WIDE   0x1C
 
@@ -509,8 +507,7 @@ static int anytone_chan_write(RIG *rig, unsigned char field, unsigned char value
 
 // What to change in a VFO's channel
 enum anytone_chop { CHOP_FREQ, CHOP_SHIFT, CHOP_OFFS, CHOP_TONE, CHOP_POWER,
-                    CHOP_WIDE, CHOP_RXTONE, CHOP_DCS, CHOP_RXDCS, CHOP_BCL,
-                    CHOP_TXPROH };
+                    CHOP_WIDE, CHOP_RXTONE, CHOP_DCS, CHOP_RXDCS, CHOP_FIELD };
 
 // Hamlib DCS codes are written with octal digits (23 means 023)
 static int anytone_dcs_to_raw(unsigned int code)
@@ -549,11 +546,8 @@ static int anytone_chan_apply(RIG *rig, vfo_t vfo, enum anytone_chop op,
     case CHOP_WIDE:
         return anytone_chan_write(rig, ANYTONE_CH_WIDE, arg ? 1 : 0, NULL, 0);
 
-    case CHOP_BCL:
-        return anytone_chan_write(rig, ANYTONE_CH_BCL, (unsigned char)arg, NULL, 0);
-
-    case CHOP_TXPROH:
-        return anytone_chan_write(rig, ANYTONE_CH_TXPROH, arg ? 1 : 0, NULL, 0);
+    case CHOP_FIELD:   // arg = field << 8 | value, no data
+        return anytone_chan_write(rig, (arg >> 8) & 0xff, arg & 0xff, NULL, 0);
 
     case CHOP_TONE:
     case CHOP_RXTONE:
@@ -1475,45 +1469,73 @@ int anytone_set_dcs_sql(RIG *rig, vfo_t vfo, tone_t code)
     RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_RXDCS, code));
 }
 
-// Per-channel extras: BCL (0 off, 1 different CDT, 2 channel free), TXPROHIBIT
+// Per-channel (per-VFO) extras: one 0x2F field each, value read back from a
+// bit field of the channel record. Confirmed on a D578UV.
+static const struct
+{
+    hamlib_token_t token;
+    unsigned char field;    // 0x2F field id
+    unsigned char rec_off;  // record byte
+    unsigned char shift, mask;
+    unsigned char max;
+} anytone_chan_ext[] =
+{
+    { TOK_BCL,        0x1F, 0x1a, 0, 0x0f, 2 }, // Off, Different CDT, Channel free
+    { TOK_TXPROHIBIT, 0x20, 0x09, 5, 0x01, 1 },
+    { TOK_TALKAROUND, 0x1E, 0x09, 7, 0x01, 1 },
+    { TOK_OPTSIG,     0x09, 0x1a, 4, 0x0f, 3 }, // Off, DTMF, 2Tone, 5Tone
+    { TOK_SQLMODE,    0x1B, 0x19, 4, 0x0f, 4 }, // SQ, CDT, TON, C&T, C|T
+};
+
+#define ANYTONE_N_CHAN_EXT (int)(sizeof(anytone_chan_ext) / sizeof(anytone_chan_ext[0]))
+
+static int anytone_chan_ext_find(hamlib_token_t token)
+{
+    int i;
+
+    for (i = 0; i < ANYTONE_N_CHAN_EXT; i++)
+    {
+        if (anytone_chan_ext[i].token == token) { return i; }
+    }
+
+    return -1;
+}
+
 int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
+    int i = anytone_chan_ext_find(token);
 
     ENTERFUNC;
     ANYTONE_REQUIRE_COMMODE(p);
 
-    switch (token)
+    if (i < 0 || val.i < 0 || val.i > anytone_chan_ext[i].max)
     {
-    case TOK_BCL:
-        if (val.i < 0 || val.i > 2) { RETURNFUNC(-RIG_EINVAL); }
-
-        RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_BCL, val.i));
-
-    case TOK_TXPROHIBIT:
-        RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_TXPROH, val.i ? 1 : 0));
-
-    default:
         RETURNFUNC(-RIG_EINVAL);
     }
+
+    RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_FIELD,
+                                (anytone_chan_ext[i].field << 8) | val.i));
 }
 
 int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *val)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
     unsigned char rec[ANYTONE_REC_READ];
+    int i = anytone_chan_ext_find(token);
     int retval;
 
     ENTERFUNC;
     ANYTONE_REQUIRE_COMMODE(p);
 
-    if (token != TOK_BCL && token != TOK_TXPROHIBIT) { RETURNFUNC(-RIG_EINVAL); }
+    if (i < 0) { RETURNFUNC(-RIG_EINVAL); }
 
     retval = anytone_chan_get(rig, vfo, rec);
 
     if (retval == RIG_OK)
     {
-        val->i = token == TOK_BCL ? (rec[0x1a] & 0x0f) : ((rec[9] >> 5) & 1);
+        val->i = (rec[anytone_chan_ext[i].rec_off] >> anytone_chan_ext[i].shift)
+                 & anytone_chan_ext[i].mask;
     }
 
     RETURNFUNC(retval);

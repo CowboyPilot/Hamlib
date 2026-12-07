@@ -37,6 +37,9 @@
 #define TOK_CLOCKSYNC TOKEN_BACKEND(4)
 #define TOK_BCL TOKEN_BACKEND(5)
 #define TOK_TXPROHIBIT TOKEN_BACKEND(6)
+#define TOK_TALKAROUND TOKEN_BACKEND(7)
+#define TOK_OPTSIG TOKEN_BACKEND(8)
+#define TOK_SQLMODE TOKEN_BACKEND(9)
 
 // Generic "set setting" command (BT-01 cmd 0x08): 08 <id> <value> + 20 pad bytes.
 // The radio ACKs with 03 08 00 00 0B. IDs below are confirmed on a D578UV
