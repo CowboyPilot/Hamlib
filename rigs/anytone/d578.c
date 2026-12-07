@@ -35,6 +35,7 @@
 //            locks the radio display to "EXTERNAL CABLE MODE"
 //
 // Usage: rigctl -m 37001 -C commode=1 -s 115200 -r /dev/ttyUSB0
+//        add -C clock_sync=local (or utc) to set the radio clock on open
 // ---------------------------------------------------------------------------
 const struct confparams anytone_cfg_params[] =
 {
@@ -42,6 +43,11 @@ const struct confparams anytone_cfg_params[] =
         TOK_COMMODE, "commode", "COM Mode",
         "Enable ADATA/COM MODE for freq/vfo/clock (locks radio display)",
         "0", RIG_CONF_CHECKBUTTON, { }
+    },
+    {
+        TOK_CLOCKSYNC, "clock_sync", "Clock sync",
+        "Set radio clock from host on open: off, local or utc (needs commode=1)",
+        "off", RIG_CONF_STRING, { }
     },
     { RIG_CONF_END, NULL, }
 };

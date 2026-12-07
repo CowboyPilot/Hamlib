@@ -34,6 +34,7 @@
 #define TOK_COMMODE TOKEN_BACKEND(1)
 #define TOK_SPKMODE TOKEN_BACKEND(2)
 #define TOK_HANDSPK TOKEN_BACKEND(3)
+#define TOK_CLOCKSYNC TOKEN_BACKEND(4)
 
 // Generic "set setting" command (BT-01 cmd 0x08): 08 <id> <value> + 20 pad bytes.
 // The radio ACKs with 03 08 00 00 0B. IDs below are confirmed on a D578UV
@@ -92,6 +93,7 @@ typedef struct _anytone_priv_data
     int           commode;
     int           spkmode;   // last value sent, -1 = unknown (radio can't report it)
     int           handspk;   // last value sent, -1 = unknown
+    int           clock_sync; // 0=off 1=local 2=utc, applied in open
     char          buf[64];
     pthread_mutex_t mutex;
     pthread_t     thread_id;

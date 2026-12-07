@@ -33,6 +33,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <strings.h>
+#include <time.h>
 
 // ---------------------------------------------------------------------------
 //    HAMLIB INCLUDES
@@ -55,6 +57,7 @@
 
 static int anytone_transaction(RIG *rig, unsigned char *cmd, int cmd_len,
                         unsigned char *reply, int reply_len, int expected_len);
+static int anytone_sync_clock(RIG *rig, int mode);
 
 DECLARE_INITRIG_BACKEND(anytone)
 {
@@ -467,6 +470,14 @@ int anytone_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         rig_debug(RIG_DEBUG_VERBOSE, "%s: commode=%d\n", __func__, p->commode);
         break;
 
+    case TOK_CLOCKSYNC:
+        if (strcasecmp(val, "local") == 0 || strcmp(val, "1") == 0) { p->clock_sync = 1; }
+        else if (strcasecmp(val, "utc") == 0 || strcmp(val, "2") == 0) { p->clock_sync = 2; }
+        else if (strcasecmp(val, "off") == 0 || strcmp(val, "0") == 0) { p->clock_sync = 0; }
+        else { RETURNFUNC(-RIG_EINVAL); }
+
+        break;
+
     default:
         RETURNFUNC(-RIG_EINVAL);
     }
@@ -484,6 +495,11 @@ int anytone_get_conf(RIG *rig, hamlib_token_t token, char *val)
     {
     case TOK_COMMODE:
         SNPRINTF(val, 128, "%d", p->commode);
+        break;
+
+    case TOK_CLOCKSYNC:
+        SNPRINTF(val, 128, "%s", p->clock_sync == 2 ? "utc" :
+                 p->clock_sync == 1 ? "local" : "off");
         break;
 
     default:
@@ -541,6 +557,22 @@ int anytone_open(RIG *rig)
         rig_debug(RIG_DEBUG_ERR, "%s: pthread_create error: %s\n", __func__,
                   strerror(errno));
         RETURNFUNC(-RIG_EINTERNAL);
+    }
+
+    if (p->commode && p->clock_sync)
+    {
+        int r = anytone_sync_clock(rig, p->clock_sync);
+
+        if (r != RIG_OK)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: clock sync failed: %s\n", __func__,
+                      rigerror(r));
+        }
+    }
+    else if (p->clock_sync)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: clock_sync needs commode=1, ignored\n",
+                  __func__);
     }
 
     RETURNFUNC(RIG_OK);
@@ -1071,54 +1103,88 @@ int anytone_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 // ---------------------------------------------------------------------------
 // anytone_set_clock — requires commode=1
 //
-// Probe confirmed: 0x55 with 6-byte payload modifies the radio's clock.
-// Sending all zeros set the date to 2070-01-01 00:00, suggesting the firmware
-// may apply a +70 year offset or use a non-standard epoch. The encoding
-// below uses straight BCD (YY MM DD HH MM) — if the radio shows the wrong
-// year, adjust the offset in the year byte calculation.
+// BT-01 command 0x51 (fw 1.03, buffer 0x20007b70), same layout as the 0x51
+// read reply, all binary:  51 HH MM SS 00 YYlo YYhi MM DD 00
+// The radio has no timezone notion here; it shows whatever is sent.
 // ---------------------------------------------------------------------------
 int anytone_set_clock(RIG *rig, int year, int month, int day,
                       int hour, int min, int sec, double msec, int utc_offset)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char cmd[10];
+    unsigned char reply[16];
+    int n;
 
     ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
 
-    if (!p->commode)
+    if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1
+            || day > 31 || hour < 0 || hour > 23 || min < 0 || min > 59)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: requires -C commode=1\n", __func__);
-        RETURNFUNC(-RIG_ENAVAIL);
+        RETURNFUNC(-RIG_EINVAL);
     }
 
-    // +ADATA:00,006\r\n  0x55 YY MM DD HH MM  \r\n  = 23 bytes
-    unsigned char cmd[23] = {
-        0x2B, 0x41, 0x44, 0x41, 0x54, 0x41, 0x3A, 0x30,
-        0x30, 0x2C, 0x30, 0x30, 0x36, 0x0D, 0x0A,
-        0x55, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x0D, 0x0A
-    };
+    if (sec < 0 || sec > 59) { sec = 0; }
 
-    int yy = year % 100;
-    cmd[16] = (unsigned char)(((yy / 10) << 4) | (yy % 10));
-    cmd[17] = (unsigned char)(((month / 10) << 4) | (month % 10));
-    cmd[18] = (unsigned char)(((day / 10) << 4) | (day % 10));
-    cmd[19] = (unsigned char)(((hour / 10) << 4) | (hour % 10));
-    cmd[20] = (unsigned char)(((min / 10) << 4) | (min % 10));
+    cmd[0] = 0x51;
+    cmd[1] = hour;
+    cmd[2] = min;
+    cmd[3] = sec;
+    cmd[4] = 0x00;
+    cmd[5] = year & 0xff;
+    cmd[6] = (year >> 8) & 0xff;
+    cmd[7] = month;
+    cmd[8] = day;
+    cmd[9] = 0x00;
 
-    rig_debug(RIG_DEBUG_VERBOSE,
-              "%s: setting clock to %04d-%02d-%02d %02d:%02d (BCD: %02X %02X %02X %02X %02X)\n",
-              __func__, year, month, day, hour, min,
-              cmd[16], cmd[17], cmd[18], cmd[19], cmd[20]);
-
-    unsigned char ack[22];
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: %04d-%02d-%02d %02d:%02d:%02d\n", __func__,
+              year, month, day, hour, min, sec);
 
     MUTEX_LOCK(&p->mutex);
-    rig_flush(RIGPORT(rig));
-    write_block(RIGPORT(rig), cmd, sizeof(cmd));
-    read_block(RIGPORT(rig), ack, 22);
+    n = anytone_adata_xfer(rig, cmd, sizeof(cmd), reply, sizeof(reply));
     MUTEX_UNLOCK(&p->mutex);
 
+    if (n < 2 || reply[0] != 0x03 || reply[1] != 0x51)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: no ACK (n=%d)\n", __func__, n);
+        RETURNFUNC(n < 0 ? n : -RIG_EPROTO);
+    }
+
     RETURNFUNC(RIG_OK);
+}
+
+// Set the radio clock from the host clock (clock_sync=1 local, 2 utc)
+static int anytone_sync_clock(RIG *rig, int mode)
+{
+    int tries, retval = -RIG_EIO;
+
+    // Right after the COM MODE handshake the radio drops commands for a
+    // moment, so settle first and retry until it ACKs.
+    for (tries = 0; tries < 3; tries++)
+    {
+        time_t now;
+        const struct tm *tm;
+
+        hl_usleep(700 * 1000);
+        now = time(NULL);
+        tm = (mode == 2) ? gmtime(&now) : localtime(&now);
+
+        if (tm == NULL)
+        {
+            return -RIG_EINTERNAL;
+        }
+
+        retval = anytone_set_clock(rig, tm->tm_year + 1900, tm->tm_mon + 1,
+                                   tm->tm_mday, tm->tm_hour, tm->tm_min,
+                                   tm->tm_sec, 0, 0);
+
+        if (retval == RIG_OK)
+        {
+            break;
+        }
+    }
+
+    return retval;
 }
 
 // ---------------------------------------------------------------------------
