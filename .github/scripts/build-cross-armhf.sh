@@ -25,7 +25,7 @@ export DEBIAN_FRONTEND=noninteractive
 dpkg --add-architecture armhf
 apt-get update
 apt-get install -y --no-install-recommends \
-    crossbuild-essential-armhf libusb-1.0-0-dev:armhf \
+    crossbuild-essential-armhf make libusb-1.0-0-dev:armhf \
     automake autoconf libtool pkg-config \
     git gettext texinfo xz-utils ca-certificates file
 echo "::endgroup::"
