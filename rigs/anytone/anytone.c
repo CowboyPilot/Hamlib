@@ -415,7 +415,7 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 //   [0..3]  RX freq, BCD, 10 Hz units      [4..7] TX offset, BCD, 10 Hz units
 //   [8]     b0-1 ch type, b2-3 power (L/M/H/T), b4 wide, b6-7 shift (0/+/-)
 //   [9]     b2-3 TX tone type (0 off, 1 CTCSS, 2 DCS)
-//   [9]     b0-1 RX tone type, b5 TX prohibit, b7 talk around
+//   [9]     b0-1 RX tone type, b4 reverse, b5 TX prohibit, b7 talk around
 //   [10]    TX CTCSS index     [11] RX CTCSS index
 //   [12..13] TX DCS code, [14..15] RX DCS code (LE16, octal value, e.g. 023 = 19)
 //   [0x19]  b4-7 squelch mode (radio sets it from the RX tone itself)
@@ -1537,6 +1537,37 @@ int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *va
         val->i = (rec[anytone_chan_ext[i].rec_off] >> anytone_chan_ext[i].shift)
                  & anytone_chan_ext[i].mask;
     }
+
+    RETURNFUNC(retval);
+}
+
+// RIG_FUNC_REV: channel reverse, field 0x1D, rec[9] b4
+int anytone_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    if (func != RIG_FUNC_REV) { RETURNFUNC(-RIG_EINVAL); }
+
+    RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_FIELD, (0x1D << 8) | (status ? 1 : 0)));
+}
+
+int anytone_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char rec[ANYTONE_REC_READ];
+    int retval;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    if (func != RIG_FUNC_REV) { RETURNFUNC(-RIG_EINVAL); }
+
+    retval = anytone_chan_get(rig, vfo, rec);
+
+    if (retval == RIG_OK) { *status = (rec[9] >> 4) & 1; }
 
     RETURNFUNC(retval);
 }

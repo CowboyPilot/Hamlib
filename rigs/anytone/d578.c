@@ -122,6 +122,8 @@ struct rig_caps anytone_d578_caps =
     .timeout            =  1000,
     .retry              =  3,
 
+    .has_get_func       =  RIG_FUNC_REV,
+    .has_set_func       =  RIG_FUNC_REV,
     .has_get_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL | RIG_LEVEL_RFPOWER,
     .has_set_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL | RIG_LEVEL_RFPOWER,
     .level_gran         =
@@ -194,6 +196,8 @@ struct rig_caps anytone_d578_caps =
     .get_dcs_code       =  anytone_get_dcs_code,
     .set_dcs_sql        =  anytone_set_dcs_sql,
     .get_dcs_sql        =  anytone_get_dcs_sql,
+    .set_func           =  anytone_set_func,
+    .get_func           =  anytone_get_func,
     .set_ext_level      =  anytone_set_ext_level,
     .get_ext_level      =  anytone_get_ext_level,
 

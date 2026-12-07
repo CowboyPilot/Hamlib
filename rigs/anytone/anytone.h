@@ -140,6 +140,8 @@ extern int anytone_set_dcs_code(RIG *rig, vfo_t vfo, tone_t code);
 extern int anytone_get_dcs_code(RIG *rig, vfo_t vfo, tone_t *code);
 extern int anytone_set_dcs_sql(RIG *rig, vfo_t vfo, tone_t code);
 extern int anytone_get_dcs_sql(RIG *rig, vfo_t vfo, tone_t *code);
+extern int anytone_set_func(RIG *rig, vfo_t vfo, setting_t func, int status);
+extern int anytone_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status);
 extern int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val);
 extern int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *val);
 
