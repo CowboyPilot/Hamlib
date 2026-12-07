@@ -90,6 +90,26 @@ const struct confparams anytone_ext_levels[] =
         TOK_SQLMODE, "SQLMODE", "Squelch mode", "0=SQ 1=CDT 2=TON 3=C&T 4=C|T",
         NULL, RIG_CONF_COMBO, { .c = { .combostr = { "SQ", "CDT", "TON", "C&T", "C|T", NULL } } }
     },
+    {
+        TOK_CHTYPE, "CHTYPE", "Channel type", "0=Analog 1=Digital 2=A+D TX A 3=A+D TX D",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Analog", "Digital", "A+D_TXA", "A+D_TXD", NULL } } }
+    },
+    {
+        TOK_COLORCODE, "COLORCODE", "Color code", "DMR color code 0-15",
+        NULL, RIG_CONF_INT, { .n = { 0, 15, 1 } }
+    },
+    {
+        TOK_TIMESLOT, "TIMESLOT", "Time slot", "0=TS1 1=TS2",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "TS1", "TS2", NULL } } }
+    },
+    {
+        TOK_RADIOID, "RADIOID", "Radio ID", "Index into the radio's Radio ID list (0 = first)",
+        NULL, RIG_CONF_INT, { .n = { 0, 249, 1 } }
+    },
+    {
+        TOK_RXGROUP, "RXGROUP", "RX group list", "Index of the RX group list (read only)",
+        NULL, RIG_CONF_INT, { .n = { 0, 255, 1 } }
+    },
     { RIG_CONF_END, NULL, }
 };
 

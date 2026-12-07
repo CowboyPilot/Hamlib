@@ -419,7 +419,9 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 //   [10]    TX CTCSS index     [11] RX CTCSS index
 //   [12..13] TX DCS code, [14..15] RX DCS code (LE16, octal value, e.g. 023 = 19)
 //   [0x19]  b4-7 squelch mode (radio sets it from the RX tone itself)
+//   [0x18]  Radio ID list index   [0x1c] RX group list index
 //   [0x1a]  b0-3 busy lock, b4-7 optional signal
+//   [0x20]  color code   [0x21] b0 time slot (0 TS1, 1 TS2)
 // Offset/shift are not taken from a head write; the radio derives them from
 // an absolute TX frequency sent with field 0x04.
 // Writes go through 2F <field> <value> <20 bytes>. Field 0x03 takes the whole
@@ -427,7 +429,7 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 // as read-modify-write. Channel writes apply to the main VFO.
 // ---------------------------------------------------------------------------
 #define ANYTONE_REC_HEAD 20
-#define ANYTONE_REC_READ 0x1c   // bytes of the record we read
+#define ANYTONE_REC_READ 0x24   // bytes of the record we read
 #define ANYTONE_CH_HEAD   0x03
 #define ANYTONE_CH_TXTONE 0x02
 #define ANYTONE_CH_TXFREQ 0x04  // data: TX freq, big-endian uint32, 10 Hz units
@@ -1478,6 +1480,7 @@ static const struct
     unsigned char rec_off;  // record byte
     unsigned char shift, mask;
     unsigned char max;
+    unsigned char numeric;  // value passed as val.f (RIG_CONF_INT) instead of val.i
 } anytone_chan_ext[] =
 {
     { TOK_BCL,        0x1F, 0x1a, 0, 0x0f, 2 }, // Off, Different CDT, Channel free
@@ -1485,6 +1488,11 @@ static const struct
     { TOK_TALKAROUND, 0x1E, 0x09, 7, 0x01, 1 },
     { TOK_OPTSIG,     0x09, 0x1a, 4, 0x0f, 3 }, // Off, DTMF, 2Tone, 5Tone
     { TOK_SQLMODE,    0x1B, 0x19, 4, 0x0f, 4 }, // SQ, CDT, TON, C&T, C|T
+    { TOK_CHTYPE,     0x01, 0x08, 0, 0x03, 3 }, // Analog, Digital, A+D TX A, A+D TX D
+    { TOK_COLORCODE,  0x21, 0x20, 0, 0x0f, 15, 1 },
+    { TOK_TIMESLOT,   0x15, 0x21, 0, 0x01, 1 }, // TS1, TS2
+    { TOK_RADIOID,    0x2C, 0x18, 0, 0xff, 249, 1 }, // index into Radio ID list
+    { TOK_RXGROUP,    0x00, 0x1c, 0, 0xff, 0, 1 },   // read only (no BT-01 write)
 };
 
 #define ANYTONE_N_CHAN_EXT (int)(sizeof(anytone_chan_ext) / sizeof(anytone_chan_ext[0]))
@@ -1509,13 +1517,22 @@ int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val
     ENTERFUNC;
     ANYTONE_REQUIRE_COMMODE(p);
 
-    if (i < 0 || val.i < 0 || val.i > anytone_chan_ext[i].max)
+    int v;
+
+    if (i < 0 || anytone_chan_ext[i].field == 0)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
+    v = anytone_chan_ext[i].numeric ? (int)(val.f + 0.5f) : val.i;
+
+    if (v < 0 || v > anytone_chan_ext[i].max)
     {
         RETURNFUNC(-RIG_EINVAL);
     }
 
     RETURNFUNC(anytone_chan_set(rig, vfo, CHOP_FIELD,
-                                (anytone_chan_ext[i].field << 8) | val.i));
+                                (anytone_chan_ext[i].field << 8) | v));
 }
 
 int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *val)
@@ -1534,8 +1551,11 @@ int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *va
 
     if (retval == RIG_OK)
     {
-        val->i = (rec[anytone_chan_ext[i].rec_off] >> anytone_chan_ext[i].shift)
-                 & anytone_chan_ext[i].mask;
+        int v = (rec[anytone_chan_ext[i].rec_off] >> anytone_chan_ext[i].shift)
+                & anytone_chan_ext[i].mask;
+
+        if (anytone_chan_ext[i].numeric) { val->f = (float)v; }
+        else { val->i = v; }
     }
 
     RETURNFUNC(retval);
