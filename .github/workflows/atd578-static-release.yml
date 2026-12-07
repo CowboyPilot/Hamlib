@@ -31,26 +31,29 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # armhf is CROSS-compiled in an amd64 container (native compiler speed,
+          # ~1-2 min); only the final arm binary is run, via binfmt, to verify.
           - suffix: armhf-trixie
-            image: arm32v7/debian:trixie-slim
-            platform: linux/arm/v7
+            image: debian:trixie-slim
+            script: build-cross-armhf.sh
+          # amd64 builds natively in a 22.04 container.
           - suffix: amd64-ubuntu2204
             image: ubuntu:22.04
-            platform: linux/amd64
+            script: build-static-rigctld.sh
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up QEMU (for armhf emulation)
+      - name: Set up QEMU (to run the cross-built arm binary for verification)
         uses: docker/setup-qemu-action@v3
 
       - name: Build static rigctld in ${{ matrix.image }}
         run: |
-          docker run --rm --platform ${{ matrix.platform }} \
+          docker run --rm --platform linux/amd64 \
             -v "$PWD":/src -w /src \
             ${{ matrix.image }} \
-            bash /src/.github/scripts/build-static-rigctld.sh ${{ matrix.suffix }}
+            bash /src/.github/scripts/${{ matrix.script }} ${{ matrix.suffix }}
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
