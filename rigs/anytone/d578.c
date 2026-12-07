@@ -22,6 +22,7 @@
 //   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "anytone.h"
+#include "idx_builtin.h"
 
 #define D578_VFO (RIG_VFO_A|RIG_VFO_B)
 #define D578_MODES (RIG_MODE_FM|RIG_MODE_AM)
