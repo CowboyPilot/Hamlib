@@ -93,6 +93,7 @@ typedef struct _anytone_priv_data
     int           commode;
     int           spkmode;   // last value sent, -1 = unknown (radio can't report it)
     int           handspk;   // last value sent, -1 = unknown
+    long          pending_offs; // Hz, offset set while simplex, 0 = none
     int           clock_sync; // 0=off 1=local 2=utc, applied in open
     char          buf[64];
     pthread_mutex_t mutex;
@@ -117,6 +118,16 @@ extern int anytone_get_vfo(RIG *rig, vfo_t *vfo);
 
 extern int anytone_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
 extern int anytone_get_freq(RIG *rig, vfo_t vfo, freq_t *freq);
+
+extern int anytone_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
+extern int anytone_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width);
+extern int anytone_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t shift);
+extern int anytone_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *shift);
+extern int anytone_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t offs);
+extern int anytone_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *offs);
+extern int anytone_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone);
+extern int anytone_get_ctcss_tone(RIG *rig, vfo_t vfo, tone_t *tone);
+extern tone_t anytone_ctcss_list[];
 
 extern int anytone_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
 extern int anytone_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);

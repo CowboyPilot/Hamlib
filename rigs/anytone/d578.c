@@ -95,16 +95,17 @@ struct rig_caps anytone_d578_caps =
     .timeout            =  1000,
     .retry              =  3,
 
-    .has_get_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL,
-    .has_set_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL,
+    .has_get_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL | RIG_LEVEL_RFPOWER,
+    .has_set_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL | RIG_LEVEL_RFPOWER,
     .level_gran         =
     {
         [LVL_AF]  = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 8 } },
         [LVL_SQL] = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 5 } },
+        [LVL_RFPOWER] = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 3 } },
     },
     .extparms           =  anytone_ext_parms,
     .parm_gran          =  {},
-    .ctcss_list         =  NULL,
+    .ctcss_list         =  anytone_ctcss_list,
     .dcs_list           =  NULL,
     .targetable_vfo     =  RIG_TARGETABLE_NONE,
     .transceive         =  0,
@@ -115,6 +116,13 @@ struct rig_caps anytone_d578_caps =
         { MHz(222), MHz(225), D578_MODES, -1, -1, D578_VFO },
         { MHz(420), MHz(450), D578_MODES, -1, -1, D578_VFO },
         RIG_FRNG_END,
+    },
+
+    .filters =
+    {
+        { RIG_MODE_FM, kHz(25) },
+        { RIG_MODE_FM, kHz(12.5) },
+        RIG_FLT_END,
     },
 
     .tx_range_list1 =
@@ -142,6 +150,15 @@ struct rig_caps anytone_d578_caps =
 
     .set_freq           =  anytone_set_freq,
     .get_freq           =  anytone_get_freq,
+
+    .set_mode           =  anytone_set_mode,
+    .get_mode           =  anytone_get_mode,
+    .set_rptr_shift     =  anytone_set_rptr_shift,
+    .get_rptr_shift     =  anytone_get_rptr_shift,
+    .set_rptr_offs      =  anytone_set_rptr_offs,
+    .get_rptr_offs      =  anytone_get_rptr_offs,
+    .set_ctcss_tone     =  anytone_set_ctcss_tone,
+    .get_ctcss_tone     =  anytone_get_ctcss_tone,
 
     .set_level          =  anytone_set_level,
     .get_level          =  anytone_get_level,
