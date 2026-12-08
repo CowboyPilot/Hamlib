@@ -9,7 +9,7 @@
  *   RG P1 P2P3P4;    - RF Gain (P1=VFO 0/1, P2-P4=000-255)
  *   MG P1P2P3;       - Mic Gain (000-100)
  *   GT P1P2P3P4;     - AGC Time Constant (0000-6000ms or code)
- *   ML P1P2P3;       - Monitor Level (000-100)
+ *   ML P1P2P3;       - Monitor on/off or level (selector-dependent)
  *   SM P1;           - S-Meter Read (P1=0 main, returns 0000-0255)
  *   RM P1;           - Meter Read (1=Main S, 2=Sub S, 3=COMP, 4=ALC, 5=PO, 6=SWR, 7=ID, 8=VDD)
  *   PC P1 P2P2P2;    - Power Control (P1=1 field head, P1=2 SPA-1)
@@ -35,18 +35,7 @@
 #define FTX1_RF_GAIN_MAX 255
 #define FTX1_MIC_GAIN_MIN 0
 #define FTX1_MIC_GAIN_MAX 100
-
-/*
- * Power ranges by head type:
- *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
- *   FIELD_12V:     0.5W - 10W (0.5W increments)
- *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
- */
-#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */
-#define FTX1_POWER_MAX_FIELD_BATTERY 6.0f /* Field head on battery maximum */
-#define FTX1_POWER_MAX_FIELD_12V 10.0f    /* Field head on 12V maximum */
-#define FTX1_POWER_MIN_SPA1 5             /* Optima/SPA-1 minimum */
-#define FTX1_POWER_MAX_SPA1 100           /* Optima/SPA-1 maximum */
+#define FTX1_SMETER_MAX 255
 
 /* Set AF Gain (AG P1 P2P3P4;) */
 int ftx1_set_af_gain(RIG *rig, vfo_t vfo, float val)
@@ -176,13 +165,67 @@ int ftx1_get_mic_gain(RIG *rig, float *val)
     return RIG_OK;
 }
 
+int ftx1_parse_monitor_response(const char *response, int selector, int *level)
+{
+    int parsed_level;
+
+    if (selector < 0 || selector > 1 || strlen(response) != 7
+            || response[0] != 'M' || response[1] != 'L'
+            || response[2] != '0' + selector
+            || response[3] < '0' || response[3] > '9'
+            || response[4] < '0' || response[4] > '9'
+            || response[5] < '0' || response[5] > '9'
+            || response[6] != ';')
+    {
+        return -RIG_EPROTO;
+    }
+
+    parsed_level = (response[3] - '0') * 100 + (response[4] - '0') * 10
+                   + response[5] - '0';
+
+    if ((selector == 0 && parsed_level > 1) || parsed_level > 100)
+    {
+        return -RIG_EPROTO;
+    }
+
+    *level = parsed_level;
+    return RIG_OK;
+}
+
+int ftx1_parse_smeter_response(const char *response, int p1, int *val)
+{
+    int level;
+
+    /* Response: SM P1 P2P3P4; (P2-P4 is 3 digits 000-255 per spec) */
+    if (p1 < 0 || p1 > 1 || strlen(response) != 7
+            || response[0] != 'S' || response[1] != 'M'
+            || response[2] != '0' + p1
+            || response[3] < '0' || response[3] > '9'
+            || response[4] < '0' || response[4] > '9'
+            || response[5] < '0' || response[5] > '9'
+            || response[6] != ';')
+    {
+        return -RIG_EPROTO;
+    }
+
+    level = (response[3] - '0') * 100 + (response[4] - '0') * 10
+            + response[5] - '0';
+
+    if (level > FTX1_SMETER_MAX)
+    {
+        return -RIG_EPROTO;
+    }
+
+    *val = level;
+    return RIG_OK;
+}
+
 /* Get S-Meter (SM P1;) */
 int ftx1_get_smeter(RIG *rig, vfo_t vfo, int *val)
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
     int ret;
     int p1 = ftx1_vfo_to_p1(rig, vfo);
-    int p1_resp, level;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s p1=%d\n", __func__,
               rig_strvfo(vfo), p1);
@@ -192,16 +235,15 @@ int ftx1_get_smeter(RIG *rig, vfo_t vfo, int *val)
     ret = newcat_get_cmd(rig);
     if (ret != RIG_OK) return ret;
 
-    /* Response: SM P1 P2P3P4; (P2-P4 is 3 digits 000-255 per spec) */
-    if (sscanf(priv->ret_data + 2, "%1d%3d", &p1_resp, &level) != 2)
+    ret = ftx1_parse_smeter_response(priv->ret_data, p1, val);
+
+    if (ret != RIG_OK)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: failed to parse '%s'\n", __func__,
                   priv->ret_data);
-        return -RIG_EPROTO;
     }
 
-    *val = level;
-    return RIG_OK;
+    return ret;
 }
 
 /* Get Meter (RM P1;) - various meters */
@@ -260,7 +302,6 @@ int ftx1_set_power(RIG *rig, float val)
     int ret;
     int head_type;
     float watts;
-    float max_power;
     int watts_int;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: val=%f\n", __func__, val);
@@ -301,30 +342,14 @@ int ftx1_set_power(RIG *rig, float val)
     if (head_type == FTX1_HEAD_SPA1)
     {
         /* Optima/SPA-1: 5-100W, always 3-digit zero-padded whole watts */
-        watts_int = (int)(val * FTX1_POWER_MAX_SPA1);
+        watts_int = (int)ftx1_normalized_to_watts(val, FTX1_HEAD_SPA1);
         if (watts_int < FTX1_POWER_MIN_SPA1) watts_int = FTX1_POWER_MIN_SPA1;
-        if (watts_int > FTX1_POWER_MAX_SPA1) watts_int = FTX1_POWER_MAX_SPA1;
         SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC2%03d;", watts_int);
     }
     else
     {
-        /*
-         * Field head power ranges:
-         *   FIELD_BATTERY: 0.5-6W
-         *   FIELD_12V:     0.5-10W
-         */
-        if (head_type == FTX1_HEAD_FIELD_BATTERY)
-        {
-            max_power = FTX1_POWER_MAX_FIELD_BATTERY;
-        }
-        else
-        {
-            max_power = FTX1_POWER_MAX_FIELD_12V;
-        }
-
-        watts = val * max_power;
+        watts = ftx1_normalized_to_watts(val, head_type);
         if (watts < FTX1_POWER_MIN_FIELD) watts = FTX1_POWER_MIN_FIELD;
-        if (watts > max_power) watts = max_power;
 
         /* Check if watts is essentially a whole number (within 0.05 tolerance) */
         /* This avoids floating-point precision issues with direct equality */
@@ -364,7 +389,6 @@ int ftx1_get_power(RIG *rig, float *val)
     int p1;
     int head_type;
     float watts;
-    float max_power;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s\n", __func__);
 
@@ -399,29 +423,16 @@ int ftx1_get_power(RIG *rig, float *val)
     if (p1 == 2)
     {
         /* Optima/SPA-1: 5-100W maps to 0.05-1.0 */
-        *val = watts / (float)FTX1_POWER_MAX_SPA1;
+        *val = ftx1_watts_to_normalized(watts, FTX1_HEAD_SPA1);
     }
     else if (p1 == 1)
     {
-        /*
-         * Field head: scale based on detected power source
-         *   FIELD_BATTERY: 0.5-6W
-         *   FIELD_12V:     0.5-10W
-         */
-        if (head_type == FTX1_HEAD_FIELD_BATTERY)
-        {
-            max_power = FTX1_POWER_MAX_FIELD_BATTERY;
-        }
-        else
-        {
-            max_power = FTX1_POWER_MAX_FIELD_12V;
-        }
-        *val = watts / max_power;
+        *val = ftx1_watts_to_normalized(watts, head_type);
     }
     else
     {
         rig_debug(RIG_DEBUG_ERR, "%s: unexpected P1=%d\n", __func__, p1);
-        *val = watts / FTX1_POWER_MAX_FIELD_12V;  /* Default to field head 12V */
+        *val = ftx1_watts_to_normalized(watts, FTX1_HEAD_FIELD_12V);  /* Default to field head 12V */
     }
 
     return RIG_OK;
@@ -557,46 +568,46 @@ int ftx1_get_vox_delay(RIG *rig, int *tenths)
 }
 
 /*
- * ftx1_set_monitor_level - Set Monitor Level (ML P1 P2P3P4;)
- * CAT command: ML P1 P2P3P4; (P1=VFO 0/1, P2-P4=000-100)
+ * ftx1_set_monitor_level - Set Monitor Level (ML 1 P2P3P4;)
+ * The FTX-1's ML selector 1 controls the global monitor level; it is not a
+ * VFO selector.
  */
 int ftx1_set_monitor_level(RIG *rig, vfo_t vfo, float val)
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
-    int p1 = ftx1_vfo_to_p1(rig, vfo);
     int level = (int)(val * 100);
 
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s p1=%d val=%f\n", __func__,
-              rig_strvfo(vfo), p1, val);
+    (void)vfo;
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: val=%f\n", __func__, val);
 
     if (level < 0) level = 0;
     if (level > 100) level = 100;
 
-    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "ML%d%03d;", p1, level);
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "ML1%03d;", level);
     return newcat_set_cmd(rig);
 }
 
 /*
  * ftx1_get_monitor_level - Get Monitor Level
- * Response: ML P1 P2P3P4; (P1=VFO, P2-P4=level)
+ * Response: ML P1 P2P3P4; (P1=1, P2-P4=level)
  */
 int ftx1_get_monitor_level(RIG *rig, vfo_t vfo, float *val)
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
     int ret;
-    int p1 = ftx1_vfo_to_p1(rig, vfo);
-    int p1_resp, level;
+    int level;
 
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s p1=%d\n", __func__,
-              rig_strvfo(vfo), p1);
+    (void)vfo;
 
-    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "ML%d;", p1);
+    rig_debug(RIG_DEBUG_VERBOSE, "%s\n", __func__);
+
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "ML1;");
 
     ret = newcat_get_cmd(rig);
     if (ret != RIG_OK) return ret;
 
-    /* Response: ML0100 (P1=0, level=100) */
-    if (sscanf(priv->ret_data + 2, "%1d%3d", &p1_resp, &level) != 2)
+    if (ftx1_parse_monitor_response(priv->ret_data, 1, &level) != RIG_OK)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: failed to parse '%s'\n", __func__,
                   priv->ret_data);
@@ -969,4 +980,32 @@ int ftx1_get_voice_msg_status(RIG *rig, int *channel)
 int ftx1_stop_voice_msg(RIG *rig)
 {
     return ftx1_play_voice_msg(rig, FTX1_PB_STOP);
+}
+
+int ftx1_power2mW(RIG *rig, unsigned int *mwpower, float power, freq_t freq,
+                    rmode_t mode)
+{
+    (void) freq;
+    (void) mode;
+
+    ENTERFUNC;
+
+    *mwpower = (unsigned int)(ftx1_normalized_to_watts(power, ftx1_get_head_type(rig)) * 1000.0 + 0.5);
+
+    RETURNFUNC(RIG_OK);
+}
+
+
+int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t freq,
+                    rmode_t mode)
+{
+
+    (void) freq;
+    (void) mode;
+
+    ENTERFUNC;
+
+    *power = ftx1_watts_to_normalized(mwpower / 1000.0, ftx1_get_head_type(rig));
+
+    RETURNFUNC(RIG_OK);
 }

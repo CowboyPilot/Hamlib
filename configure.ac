@@ -61,12 +61,12 @@ dnl AS_IF([test "x$enable_static" = "xyes" && test "x$enable_shared" = "xyes"], 
 dnl     AC_MSG_ERROR([Both --enable-static and --enable-shared cannot be enabled at the same time.])
 dnl ])
 
-dnl New backends must be listed here!  Also the new Makefile path must be
-dnl added to AC_CONFIG_FILES near the end of this file.  See README.developer
+dnl New backends must be listed here and their local.mk fragments included
+dnl in the top-level Makefile.am. See README.developer.
 dnl Beware of duplication should a backend directory include both rig and
 dnl rotor definitions, e.g. "dummy".  Optional backends will not be listed
 dnl here but will be added later, e.g. "winradio".
-RIG_BACKEND_LIST="rigs/adat rigs/alinco rigs/aor rigs/barrett rigs/codan rigs/dorji rigs/drake rigs/dummy rigs/elad rigs/flexradio rigs/icom rigs/icmarine rigs/jrc rigs/kachina rigs/kenwood rigs/kit rigs/lowe rigs/pcr rigs/prm80 rigs/racal rigs/rft rigs/rs rigs/simplecat rigs/skanti rigs/tapr rigs/tentec rigs/tuner rigs/uniden rigs/wj rigs/yaesu rigs/gomspace rigs/mds rigs/anytone rigs/motorola rigs/commradio rigs/guohetec rigs/harris"
+RIG_BACKEND_LIST="rigs/adat rigs/alinco rigs/aor rigs/barrett rigs/codan rigs/dorji rigs/drake rigs/dummy rigs/elad rigs/flexradio rigs/icom rigs/icmarine rigs/jrc rigs/kachina rigs/kenwood rigs/kit rigs/lowe rigs/pcr rigs/prm80 rigs/racal rigs/rft rigs/rs rigs/simplecat rigs/skanti rigs/tapr rigs/tci rigs/tentec rigs/tuner rigs/uniden rigs/wj rigs/yaesu rigs/gomspace rigs/mds rigs/anytone rigs/motorola rigs/commradio rigs/guohetec rigs/harris rigs/ats-mini"
 RIG_BACKEND_OPTIONAL_LIST=""
 ROT_BACKEND_LIST="rotators/amsat rotators/apex rotators/ars rotators/celestron rotators/cnctrk rotators/grbltrk rotators/easycomm rotators/ether6 rotators/flir rotators/fodtrack rotators/gs232a rotators/heathkit rotators/m2 rotators/meade rotators/rotorez rotators/sartek rotators/saebrtrack rotators/spid rotators/ts7400 rotators/prosistel rotators/ioptron rotators/satel rotators/skywatcher rotators/radant"
 ROT_BACKEND_OPTIONAL_LIST="rotators/androidsensor"
@@ -128,6 +128,11 @@ m4_ifdef([AM_PROG_AR], [AM_PROG_AR])
 ## ----------------------------------- ##
 
 AC_C_INLINE
+
+dnl Defines WORDS_BIGENDIAN on big-endian hosts. The streaming subsystem's
+dnl sample converters operate in host byte order and currently require a
+dnl little-endian host (see src/stream_convert.c).
+AC_C_BIGENDIAN
 
 dnl Set warnings for compilation
 dnl CFLAGS and CXXFLAGS are reserved for user, so set their AM_* counterparts.
@@ -222,6 +227,13 @@ AC_TYPE_SIZE_T
 AC_CHECK_TYPES([siginfo_t],[],[],[[#include <signal.h>]])
 AC_CHECK_TYPES([sig_atomic_t],[],[],[[#include <signal.h>]])
 
+dnl Check for TIOCEXCL ioctl constant for exclusive port access
+AC_MSG_CHECKING([for TIOCEXCL ioctl constant])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM(
+    [[#include <sys/ioctl.h>]],
+    [[int x = TIOCEXCL;]])],
+    [AC_MSG_RESULT([yes])
+     AC_DEFINE([HAVE_TIOCEXCL], [1], [Define if TIOCEXCL is available])])
 
 dnl Checks for libraries.
 
@@ -362,7 +374,11 @@ AS_CASE(["$host_os"],
 
     [mingw* | pw32* | cygwin*], [
 	AM_CONDITIONAL([VERSIONDLL], true)
-	WINLDFLAGS="-Wl,--output-def,libhamlib.def -Wl,--add-stdcall-alias"
+	# --export-all-symbols matches ELF/Mach-O visibility, where every
+	# extern symbol is available: rigctld and the test programs link
+	# internal stream_* helpers that HAMLIB_EXPORT does not cover, and
+	# any explicit dllexport otherwise disables binutils auto-export.
+	WINLDFLAGS="-Wl,--output-def,libhamlib.def -Wl,--add-stdcall-alias -Wl,--export-all-symbols"
     VERSIONDLL="version_dll.rc"
 	AC_SUBST([WINLDFLAGS])
 
@@ -454,6 +470,8 @@ AS_IF([test x"$cf_with_indi_support" != "xno"],
 	[ROT_BACKEND_OPTIONAL_LIST="$ROT_BACKEND_OPTIONAL_LIST rotators/indi"]
 )
 
+AM_CONDITIONAL([BUILD_INDI], [test "x$cf_with_indi_support" != "xno"])
+
 dnl Check if libgd-dev is installed, so we can enable rigmatrix
 AC_MSG_CHECKING([whether to build HTML rig feature matrix])
 AC_ARG_ENABLE([html-matrix],
@@ -524,6 +542,36 @@ AC_SUBST([HAMLIB_PC_LIBUSB])
 
 dnl Configure the tests/Makefile.am conditional
 AM_CONDITIONAL([TESTS_HAVE_LIBUSB], [test x"${cf_with_libusb}" = "xyes"])
+
+
+dnl Check for libsamplerate, used for stream resampling.
+dnl Require >= 0.1.9: that is the first BSD-2-Clause release; earlier
+dnl versions were GPL and would conflict with the LGPL frontend.
+AC_MSG_CHECKING([whether to use libsamplerate for stream resampling])
+AC_ARG_WITH([samplerate],
+    [AS_HELP_STRING([--without-samplerate],
+        [disable libsamplerate stream resampling @<:@default=yes@:>@])],
+        [cf_with_samplerate=$with_samplerate],
+        [cf_with_samplerate=yes]
+    )
+
+AC_MSG_RESULT([$cf_with_samplerate])
+
+HAMLIB_PC_SAMPLERATE=""
+
+AS_IF([test x"${cf_with_samplerate}" = "xyes"], [
+    PKG_CHECK_MODULES([SAMPLERATE],
+                      [samplerate >= 0.1.9],
+                      [AC_DEFINE([HAVE_SAMPLERATE],
+                          [1],
+                          [Define if libsamplerate is available])
+                      HAMLIB_PC_SAMPLERATE="samplerate >= 0.1.9"],
+                      [AC_MSG_WARN([libsamplerate >= 0.1.9 not found, stream resampling will be disabled])
+                      cf_with_samplerate=no
+                      ])
+    ])
+
+AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
 
 dnl libxml2 required for rigmem XML support; make it build time optional.
@@ -829,6 +877,8 @@ dnl Check for libdl and set DL_LIBS if found--used for linradio WR-G313 backend.
       ],
       [RIG_BACKEND_OPTIONAL_LIST="$RIG_BACKEND_OPTIONAL_LIST rigs/winradio"])
 
+AM_CONDITIONAL([BUILD_WINRADIO], [test "x$cf_with_winradio" = "xyes"])
+
 dnl Set conditional compilation for G-313.
 AS_CASE(["$host_os"],
 	[mingw* | pw32* | cygwin ], [
@@ -926,9 +976,6 @@ AC_SUBST([AM_CXXFLAGS])
 
 
 AC_CONFIG_FILES([Makefile
-amplifiers/elecraft/Makefile
-amplifiers/expert/Makefile
-amplifiers/gemini/Makefile
 bindings/Makefile
 c++/Makefile
 doc/hamlib.cfg
@@ -936,74 +983,11 @@ doc/Makefile
 include/Makefile
 lib/Makefile
 macros/Makefile
-rigs/adat/Makefile
-rigs/alinco/Makefile
-rigs/anytone/Makefile
-rigs/aor/Makefile
-rigs/barrett/Makefile
-rigs/codan/Makefile
-rigs/commradio/Makefile
-rigs/dorji/Makefile
-rigs/drake/Makefile
-rigs/dummy/Makefile
-rigs/elad/Makefile
-rigs/flexradio/Makefile
-rigs/gomspace/Makefile
-rigs/guohetec/Makefile
-rigs/harris/Makefile
-rigs/icmarine/Makefile
-rigs/icom/Makefile
-rigs/jrc/Makefile
-rigs/kachina/Makefile
-rigs/kenwood/Makefile
-rigs/kit/Makefile
-rigs/lowe/Makefile
-rigs/mds/Makefile
-rigs/motorola/Makefile
-rigs/pcr/Makefile
-rigs/prm80/Makefile
-rigs/racal/Makefile
-rigs/rft/Makefile
-rigs/rs/Makefile
-rigs/simplecat/Makefile
-rigs/skanti/Makefile
-rigs/tapr/Makefile
-rigs/tentec/Makefile
-rigs/tuner/Makefile
-rigs/uniden/Makefile
-rigs/winradio/Makefile
-rigs/wj/Makefile
-rigs/yaesu/Makefile
-rotators/amsat/Makefile
-rotators/androidsensor/Makefile
-rotators/apex/Makefile
-rotators/ars/Makefile
-rotators/celestron/Makefile
-rotators/cnctrk/Makefile
-rotators/easycomm/Makefile
-rotators/ether6/Makefile
-rotators/flir/Makefile
-rotators/fodtrack/Makefile
-rotators/grbltrk/Makefile
-rotators/gs232a/Makefile
-rotators/heathkit/Makefile
-rotators/indi/Makefile
-rotators/ioptron/Makefile
-rotators/m2/Makefile
-rotators/meade/Makefile
-rotators/prosistel/Makefile
-rotators/radant/Makefile
-rotators/rotorez/Makefile
-rotators/saebrtrack/Makefile
-rotators/sartek/Makefile
-rotators/satel/Makefile
-rotators/skywatcher/Makefile
-rotators/spid/Makefile
-rotators/ts7400/Makefile
 scripts/Makefile
 security/Makefile
 simulators/Makefile
 src/Makefile
+test/Makefile
 tests/Makefile
 hamlib.pc
 ])
@@ -1029,6 +1013,7 @@ echo \
     With rigmem XML support         ${cf_with_xml_support}
     With Readline support           ${cf_with_readline_support}
     With INDI support               ${cf_with_indi_support}
+    With libsamplerate support      ${cf_with_samplerate}
 
     Enable HTML rig feature matrix  ${cf_enable_html_matrix}
     Enable WinRadio                 ${cf_with_winradio}

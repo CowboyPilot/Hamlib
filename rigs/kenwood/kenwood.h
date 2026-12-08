@@ -95,6 +95,7 @@ extern struct confparams kenwood_cfg_params[];
 #define RIG_IS_K4        (rig->caps->rig_model == RIG_MODEL_K4)
 #define RIG_IS_THD7A     (rig->caps->rig_model == RIG_MODEL_THD7A)
 #define RIG_IS_THD74     (rig->caps->rig_model == RIG_MODEL_THD74)
+#define RIG_IS_THD75     (rig->caps->rig_model == RIG_MODEL_THD75)
 #define RIG_IS_TMD700    (rig->caps->rig_model == RIG_MODEL_TMD700)
 #define RIG_IS_TS2000    (rig->caps->rig_model == RIG_MODEL_TS2000)
 #define RIG_IS_TS50      (rig->caps->rig_model == RIG_MODEL_TS50)
@@ -177,6 +178,14 @@ struct kenwood_priv_data
     bool is_k4;
     bool is_k4d;
     bool is_k4hd;
+    bool k4_stream_unusable;
+    bool k4_marker_pending;
+    const char *k4_raw_fence;
+    unsigned k4_raw_ids_needed;
+    bool k4_raw_fence_sent;
+    bool k4_raw_frame_aligned;
+    size_t k4_frame_length;
+    char k4_frame[KENWOOD_MAX_BUF_LEN];
     int no_id;  // if true will not send ID; with every set command
     //int opened; // true once rig_open is called to avoid setting VFOA every open call
     rmode_t modeA;
@@ -203,12 +212,19 @@ extern tone_t kenwood38_ctcss_list[];
 extern tone_t kenwood42_ctcss_list[];
 extern tone_t kenwood51_ctcss_list[];
 
+int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr);
+void kenwood_k4_reset(RIG *rig);
+int kenwood_transaction_k4_read(RIG *rig, const char *cmdstr, char *data,
+                                size_t datasize);
+/* A zero deadline gives stream recovery and the read their own port timeouts. */
+int kenwood_transaction_k4_read_until(RIG *rig, const char *cmdstr, char *data,
+                                      size_t datasize, int64_t deadline);
 int kenwood_transaction(RIG *rig, const char *cmdstr, char *data, size_t datasize);
 int kenwood_safe_transaction(RIG *rig, const char *cmd, char *buf,
                              size_t buf_size, size_t expected);
 
 rmode_t kenwood2rmode(unsigned char mode, const rmode_t mode_table[]);
-char rmode2kenwood(rmode_t mode, const rmode_t mode_table[]);
+int rmode2kenwood(rmode_t mode, const rmode_t mode_table[]);
 
 int kenwood_init(RIG *rig);
 int kenwood_cleanup(RIG *rig);
@@ -310,6 +326,7 @@ extern struct rig_caps sdrconsole_caps;
 extern struct rig_caps thd7a_caps;
 extern struct rig_caps thd72a_caps;
 extern struct rig_caps thd74_caps;
+extern struct rig_caps thd75_caps;
 extern struct rig_caps tmd700_caps;
 extern struct rig_caps thf7a_caps;
 extern struct rig_caps thf7e_caps;

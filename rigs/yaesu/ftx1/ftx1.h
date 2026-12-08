@@ -24,6 +24,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
+#include "cache.h"
 
 /*
  * FTX-1 rig ID constants
@@ -61,6 +62,44 @@
 #define FTX1_HEAD_FIELD FTX1_HEAD_FIELD_12V
 
 /*
+ * Power ranges by head type:
+ *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
+ *   FIELD_12V:     0.5W - 10W (0.5W increments)
+ *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
+ */
+#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */
+#define FTX1_POWER_MAX_FIELD_BATTERY 6.0f /* Field head on battery maximum */
+#define FTX1_POWER_MAX_FIELD_12V 10.0f    /* Field head on 12V maximum */
+#define FTX1_POWER_MIN_SPA1 5             /* Optima/SPA-1 minimum */
+#define FTX1_POWER_MAX_SPA1 100           /* Optima/SPA-1 maximum */
+
+static inline float ftx1_max_watts(int head_type)
+{
+    if (head_type == FTX1_HEAD_FIELD_BATTERY)
+        return FTX1_POWER_MAX_FIELD_BATTERY;
+    else if (head_type == FTX1_HEAD_FIELD_12V)
+        return FTX1_POWER_MAX_FIELD_12V;
+    else
+        return FTX1_POWER_MAX_SPA1;
+}
+
+static inline float ftx1_watts_to_normalized(float watts, int head_type)
+{
+    float result = watts / ftx1_max_watts(head_type);
+
+    if (result > 1.0f)
+        result = 1.0f;
+
+    return result;
+}
+
+static inline float ftx1_normalized_to_watts(float normalized, int head_type)
+{
+    normalized = (normalized > 1.0f) ? 1.0f : normalized;
+    return normalized * ftx1_max_watts(head_type);
+}
+
+/*
  * FTX1_VFO_TO_P1 - Convert Hamlib VFO to FTX-1 P1 parameter
  *
  * FTX-1 CAT commands use P1=0 for MAIN VFO and P1=1 for SUB VFO.
@@ -86,9 +125,11 @@
 static inline int ftx1_vfo_to_p1(RIG *rig, vfo_t vfo)
 {
     /* Resolve currVFO to actual VFO */
-    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE) {
-        vfo = STATE(rig)->current_vfo;
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE)
+    {
+        vfo = rig_get_current_vfo_state(rig);
     }
+
     return (vfo == RIG_VFO_SUB || vfo == RIG_VFO_B) ? 1 : 0;
 }
 
@@ -130,15 +171,14 @@ static inline int ftx1_vfo_to_p1(RIG *rig, vfo_t vfo)
  * Maps raw RM5 (PO) values to watts (approximate)
  */
 #define FTX1_RFPOWER_METER_CAL { \
-    7, \
+    6, \
     { \
         {0, 0.0f}, \
-        {10, 0.8f}, \
-        {50, 8.0f}, \
-        {100, 26.0f}, \
-        {150, 54.0f}, \
-        {200, 92.0f}, \
-        {250, 140.0f}, \
+        {50, 5.0f}, \
+        {70, 10.0f}, \
+        {95, 20.0f}, \
+        {125, 40.0f}, \
+        {235, 150.0f}, \
     } \
 }
 
@@ -222,6 +262,31 @@ extern int ftx1_has_spa1(RIG *rig);
 extern int ftx1_get_head_type(RIG *rig);
 
 /*
+ * FTX-1 antenna tuner types (per-antenna, EX030701 for ANT1 / EX030702 for
+ * ANT2).  The active HF antenna is EX030704 (0=ANT1, 1=ANT2).  INT / INT(FAST)
+ * require the SPA-1/Optima amplifier; EXT and ATAS work on any head type.
+ * Hardware-verified against the rad-con model.
+ */
+#define FTX1_TUNER_TYPE_INT       0   /* Internal (SPA-1)      */
+#define FTX1_TUNER_TYPE_INT_FAST  1   /* Internal fast (SPA-1) */
+#define FTX1_TUNER_TYPE_EXT       2   /* External tuner        */
+#define FTX1_TUNER_TYPE_ATAS      3   /* ATAS motorized antenna */
+
+/*
+ * ftx1_get_effective_tuner_type - tuner type of the active HF antenna
+ * (defined in ftx1_ext.c).  Returns 0=INT, 1=INT(FAST), 2=EXT, 3=ATAS.
+ */
+extern int ftx1_get_effective_tuner_type(RIG *rig, int *type);
+
+/*
+ * FTX-1 antenna-tuner AC operations (defined in ftx1_tx.c).
+ * ftx1_atas_ctrl action: 0=stop(AC120) 1=up(AC121) 2=down(AC122) 3=start(AC123).
+ */
+extern int ftx1_set_tuner(RIG *rig, int mode);
+extern int ftx1_get_tuner(RIG *rig, int *mode);
+extern int ftx1_atas_ctrl(RIG *rig, int action);
+
+/*
  * ftx1_ensure_vfo_mode - force the radio out of Memory mode if the driver
  * knows it entered via a prior set_mem.  Call at the top of any VFO-state
  * setter that would otherwise fail or behave transiently in Memory mode.
@@ -240,5 +305,17 @@ extern int ftx1_get_band_select(RIG *rig, vfo_t vfo, int *band);
  */
 extern int ftx1_freq_to_tone_num(unsigned int freq);
 extern unsigned int ftx1_tone_num_to_freq(int num);
+extern int ftx1_code_to_dcs_num(unsigned int code);
+extern unsigned int ftx1_dcs_num_to_code(int num);
+
+extern int ftx1_parse_clar_state(const char *response, char vfo,
+                                 char *rx_enabled, char *tx_enabled);
+extern int ftx1_parse_clar_offset(const char *response, char vfo,
+                                  shortfreq_t *offset);
+extern int ftx1_parse_ex_menu_response(const char *response, int group,
+                                       int section, int item, int *value);
+extern int ftx1_parse_monitor_response(const char *response, int selector,
+                                       int *level);
+extern int ftx1_parse_smeter_response(const char *response, int p1, int *value);
 
 #endif /* _FTX1_H */

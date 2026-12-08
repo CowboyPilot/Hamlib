@@ -37,6 +37,7 @@
 #include "cal.h"
 #include "cache.h"
 #include "misc.h"
+#include "rig_internal.h"
 
 #include "kenwood.h"
 #include "ts990s.h"
@@ -129,6 +130,7 @@ static const struct kenwood_id_string kenwood_id_string_list[] =
     { RIG_MODEL_TMD710, "TM-D710" },
     { RIG_MODEL_THD72A, "TH-D72" },
     { RIG_MODEL_THD74, "TH-D74" },
+    { RIG_MODEL_THD75, "TH-D75" },
     { RIG_MODEL_TMV7, "TM-V7" },
     { RIG_MODEL_TMV71,  "TM-V71" },
     { RIG_MODEL_THF6A,  "TH-F6" },
@@ -242,7 +244,8 @@ struct confparams kenwood_cfg_params[] =
 static int remove_nonprint(char *s)
 {
     int j = 0;
-    if (s == NULL) return 0;
+
+    if (s == NULL) { return 0; }
 
     for (int i = 0; s[i] != '\0'; ++i)
     {
@@ -251,6 +254,7 @@ static int remove_nonprint(char *s)
             s[j++] = s[i]; // Copy printable character
         }
     }
+
     s[j] = '\0'; // Null-terminate the string
 
     return j; // Return the new length of the string
@@ -276,8 +280,14 @@ static int remove_nonprint(char *s)
  *   RIG_REJECTED - if a negative acknowledge was received or command not
  *          recognized by rig.
  */
-int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
-                        size_t datasize)
+static int k4_stream_failure(RIG *rig, int error);
+static int k4_prepare_stream(RIG *rig);
+static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize);
+static int k4_drain_marker(RIG *rig, const char *command, char *data,
+                           size_t capacity, int64_t deadline, int recovering);
+
+static int kenwood_transaction_retry(RIG *rig, const char *cmdstr, char *data,
+                                     size_t datasize)
 {
     char buffer[KENWOOD_MAX_BUF_LEN]; /* use our own buffer since
                                        verification may need a longer
@@ -288,6 +298,10 @@ int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
     int len;
     int resp_len;  // Response length
     int retry_read = 0;
+    int command_sent = 0;
+    int write_attempted = 0;
+    int complete_query_rejection = 0;
+    int k4_verification_accounted = 0;
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     struct kenwood_priv_caps *caps = kenwood_caps(rig);
     struct rig_state *rs;
@@ -313,6 +327,8 @@ int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
 
     rs = STATE(rig);
     rp = RIGPORT(rig);
+
+    if (RIG_IS_K4 && priv->k4_stream_unusable) { return -RIG_EIO; }
 
     rs->transaction_active = 1;
 
@@ -340,10 +356,10 @@ int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
     }
 
     if (cmdstr && (strlen(cmdstr) > 2 || strcmp(cmdstr, "RX") == 0
-                   || strncmp(cmdstr, "TX", 2) == 0 || strncmp(cmdstr, "ZZTX", 4)) == 0)
+                   || strncmp(cmdstr, "TX", 2) == 0))
     {
         // then we must be setting something so we'll invalidate the cache
-        rig_debug(RIG_DEBUG_TRACE, "%s: cache invalidated\n", __func__);
+        rig_debug(RIG_DEBUG_CACHE, "%s: cache invalidated\n", __func__);
         priv->cache_start.tv_sec = 0;
     }
 
@@ -351,6 +367,12 @@ int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
     cmdtrm_str[1] = '\0';
 
 transaction_write:
+
+    if (command_sent && RIG_IS_K4)
+    {
+        if (retval >= 0) { retval = -RIG_EPROTO; }
+        goto transaction_quit;
+    }
 
     if (cmdstr)
     {
@@ -378,6 +400,7 @@ transaction_write:
         /* flush anything in the read buffer before command is sent */
         rig_flush(rp);
 
+        write_attempted = 1;
         retval = write_block(rp, (unsigned char *) cmd, len);
 
         free(cmd);
@@ -387,6 +410,8 @@ transaction_write:
             goto transaction_quit;
         }
     }
+
+    command_sent = 1;
 
     // we're not going to do the verify on RX cmd
     // Seems some rigs (like TS-480) return "?" when RX is done while PTT=OFF
@@ -411,7 +436,7 @@ transaction_write:
         {
             // most command we give them a little time -- but not KY
             if (strncmp(cmdstr, "KY", 2) != 0 || (cmdstr[2] != ' ' && cmdstr[2] != '0'
-						&& cmdstr[2] != '2'))
+                                                  && cmdstr[2] != '2'))
             {
                 hl_usleep(200 * 1000);    // give little settle time for these commands
             }
@@ -438,6 +463,15 @@ transaction_write:
         {
             goto transaction_quit;
         }
+
+        if (RIG_IS_K4 && strcmp(priv->verify_cmd, "ID;") == 0)
+        {
+            int64_t deadline = rig_monotonic_ms() + rp->timeout;
+            priv->k4_marker_pending = true;
+            k4_verification_accounted = 1;
+            retval = k4_drain_marker(rig, NULL, NULL, 0, deadline, 0);
+            goto transaction_quit;
+        }
     }
 
 transaction_read:
@@ -447,6 +481,9 @@ transaction_read:
     // eventually we should be able to get rid of this but requires testing all Kenwood rigs
     len = min(datasize ? datasize + 1 : priv->verify_cmd_len + 48,
               KENWOOD_MAX_BUF_LEN);
+
+    if (RIG_IS_K4) { len = sizeof(buffer); }
+
     retval = read_string(rp, (unsigned char *) buffer, len,
                          cmdtrm_str, strlen(cmdtrm_str), 0, 1);
     rig_debug(RIG_DEBUG_TRACE, "%s: read_string len=%d '%s'\n", __func__,
@@ -510,8 +547,31 @@ transaction_read:
         goto transaction_quit;
     }
 
+    if (RIG_IS_K4 && resp_len > 4 && strncmp(buffer, "ER", 2) == 0)
+    {
+        char *end;
+        long code = strtol(buffer + 2, &end, 10);
+
+        if (isdigit((unsigned char)buffer[2]) && code > 0
+                && (*end == ':' || *end == ';'))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: K4 reported %s while waiting for %s\n",
+                      __func__, buffer, cmdstr ? cmdstr : "reply");
+            retval = -RIG_ERJCTED;
+            goto transaction_quit;
+        }
+    }
+
     if (resp_len == 2)
     {
+        if (RIG_IS_K4)
+        {
+            retval = buffer[0] == '?' ? -RIG_ERJCTED : -RIG_EPROTO;
+            complete_query_rejection = buffer[0] == '?' && datasize > 0
+                                       && cmdstr && strcmp(cmdstr, "ID") != 0;
+            goto transaction_quit;
+        }
+
         switch (buffer[0])
         {
         case 'N':
@@ -713,6 +773,12 @@ transaction_read:
 
 transaction_quit:
 
+    if (RIG_IS_K4 && write_attempted && retval < 0 && !complete_query_rejection
+            && !k4_verification_accounted)
+    {
+        k4_stream_failure(rig, retval);
+    }
+
     // update the cache
     if (retval == RIG_OK && cmdstr && strcmp(cmdstr, "IF") == 0)
     {
@@ -722,6 +788,484 @@ transaction_quit:
 
     rs->transaction_active = 0;
     RETURNFUNC2(retval);
+}
+
+
+int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
+                        size_t datasize)
+{
+    int retval;
+
+    if (!RIG_IS_K4)
+    {
+        return kenwood_transaction_retry(rig, cmdstr, data, datasize);
+    }
+
+    rig_lock(rig, 1);
+    retval = k4_prepare_stream(rig);
+    if (retval == RIG_OK)
+    {
+        retval = datasize ? k4_query(rig, cmdstr, data, datasize)
+                 : kenwood_transaction_retry(rig, cmdstr, data, datasize);
+    }
+    rig_lock(rig, 0);
+    return retval;
+}
+
+/* A newly opened TCP connection cannot contain replies from the old stream. */
+void kenwood_k4_reset(RIG *rig)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    if (!RIG_IS_K4 || RIGPORT(rig)->type.rig != RIG_PORT_NETWORK) { return; }
+    priv->k4_stream_unusable = false;
+    priv->k4_raw_fence = NULL;
+    priv->k4_raw_fence_sent = false;
+    priv->k4_marker_pending = false;
+    priv->k4_frame_length = 0;
+    priv->cache_start.tv_sec = 0;
+    rig_invalidate_cache(rig);
+    rig_invalidate_cache_current_freq(rig);
+}
+
+static void k4_invalidate_observations(RIG *rig)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->cache_start.tv_sec = 0;
+    rig_invalidate_cache(rig);
+    rig_invalidate_cache_current_freq(rig);
+}
+
+static int k4_stream_failure(RIG *rig, int error)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->k4_stream_unusable = true;
+    k4_invalidate_observations(rig);
+    return error;
+}
+
+static int k4_read_frame(RIG *rig, int64_t deadline)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    hamlib_port_t *port = RIGPORT(rig);
+
+    for (;;)
+    {
+        char byte[2];
+        int64_t remaining = deadline - rig_monotonic_ms();
+        int saved_timeout = port->timeout;
+        int saved_timeout_retry = port->timeout_retry;
+        int retval;
+
+        if (remaining <= 0) { return -RIG_ETIMEOUT; }
+
+        port->timeout = (int)remaining;
+        port->timeout_retry = 0;
+        retval = read_string_direct(port, (unsigned char *)byte, sizeof(byte),
+                                    ";", 1, 0, 1);
+        port->timeout = saved_timeout;
+        port->timeout_retry = saved_timeout_retry;
+
+        if (retval < 0) { return retval; }
+
+        if (retval != 1) { return -RIG_EPROTO; }
+
+        if (byte[0] == ';')
+        {
+            if (priv->k4_frame_length < sizeof(priv->k4_frame))
+            {
+                priv->k4_frame[priv->k4_frame_length] = '\0';
+            }
+            else { priv->k4_frame[0] = '\0'; }
+            priv->k4_frame_length = 0;
+            return RIG_OK;
+        }
+
+        if (priv->k4_frame_length >= sizeof(priv->k4_frame) - 1 || byte[0] == '\0')
+        {
+            if (!priv->k4_raw_fence) { return -RIG_EPROTO; }
+            /* Raw replies may be longer than a typed CAT result. Discard the
+             * whole frame, including a suffix resembling the recovery fence. */
+            priv->k4_frame_length = sizeof(priv->k4_frame);
+        }
+        else { priv->k4_frame[priv->k4_frame_length++] = byte[0]; }
+    }
+}
+
+static int k4_drain_marker(RIG *rig, const char *command, char *data,
+                           size_t capacity, int64_t deadline, int recovering)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int error = RIG_OK;
+    int observed = command == NULL;
+    size_t command_length = command ? strlen(command) : 0;
+
+    for (int frames = 0; frames < 128; frames++)
+    {
+        int retval = k4_read_frame(rig, deadline);
+        const char *frame = priv->k4_frame;
+
+        if (retval != RIG_OK)
+        {
+            if (retval == -RIG_ETIMEOUT && priv->k4_marker_pending)
+            {
+                k4_invalidate_observations(rig);
+                return error != RIG_OK ? error : retval;
+            }
+            return k4_stream_failure(rig, error != RIG_OK ? error : retval);
+        }
+
+        if (strcmp(frame, "ID017") == 0)
+        {
+            priv->k4_marker_pending = false;
+            if (recovering) { return RIG_OK; }
+            if (command && strcmp(command, "ID") == 0)
+            {
+                if (strlen(frame) >= capacity) { error = -RIG_EPROTO; }
+                else { strcpy(data, frame); observed = 1; }
+            }
+            return error != RIG_OK ? error : observed ? RIG_OK : -RIG_EPROTO;
+        }
+
+        if (strncmp(frame, "ID", 2) == 0)
+        {
+            return k4_stream_failure(rig, -RIG_EPROTO);
+        }
+
+        if (frame[0] && frame[1] == '\0')
+        {
+            switch (frame[0])
+            {
+            case '?': error = -RIG_ERJCTED; break;
+            case 'N': error = -RIG_ENAVAIL; break;
+            case 'O': error = -RIG_EPROTO; break;
+            case 'E': error = -RIG_EIO; break;
+            }
+        }
+
+        if (strncmp(frame, "ER", 2) == 0)
+        {
+            char *end;
+            long code = strtol(frame + 2, &end, 10);
+
+            if (strlen(frame) >= 4 && isdigit((unsigned char)frame[2])
+                    && isdigit((unsigned char)frame[3]) && code > 0
+                    && (*end == ':' || *end == '\0')) { error = -RIG_ERJCTED; }
+        }
+
+        if (command && strncmp(frame, command, command_length) == 0
+                && frame[command_length] != '$')
+        {
+            if (strlen(frame) >= capacity) { error = -RIG_EPROTO; }
+            else
+            {
+                strcpy(data, frame);
+                observed = 1;
+            }
+        }
+    }
+
+    /* Complete frames leave the outstanding marker identifiable on the next call. */
+    k4_invalidate_observations(rig);
+    return error != RIG_OK ? error : -RIG_EPROTO;
+}
+
+/* A raw read (or the caller's flush) may have consumed only the beginning
+ * of a frame. The first probe provides a delimiter before the final reply.
+ * Only accept the selected final reply at a known frame boundary. */
+static int k4_finish_raw(RIG *rig, int64_t deadline)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    const char *fence = priv->k4_raw_fence;
+    int retval;
+
+    if (!priv->k4_raw_fence_sent)
+    {
+        const char *probe = "RVM;ID;";
+        if (!priv->k4_raw_ids_needed && strcmp(fence, "ID") != 0)
+        {
+            probe = strcmp(fence, "RVM") == 0 ? "ID;RVM;" : "ID;RVD;";
+        }
+        retval = write_block(RIGPORT(rig), (const unsigned char *)probe, strlen(probe));
+        if (retval != RIG_OK) { return k4_stream_failure(rig, retval); }
+        priv->k4_raw_fence_sent = true;
+        priv->k4_raw_frame_aligned = false;
+    }
+
+    for (int i = 0; i < 128; i++)
+    {
+        const char *frame = priv->k4_frame;
+        retval = k4_read_frame(rig, deadline);
+        if (retval == -RIG_ETIMEOUT) { return retval; }
+        if (retval != RIG_OK) { return k4_stream_failure(rig, retval); }
+        if (!priv->k4_raw_frame_aligned)
+        {
+            priv->k4_raw_frame_aligned = true;
+            continue;
+        }
+
+        /* When the batch itself requests every marker type, wait for more
+         * complete ID replies than the batch could have produced. At least
+         * one then belongs to our probe. All earlier raw output has passed,
+         * so a final firmware reply cannot be mistaken for a raw one.
+         * Issue one probe per matching frame to bound buffering. */
+        if (priv->k4_raw_ids_needed)
+        {
+            if (strcmp(frame, "ID017") == 0)
+            {
+                priv->k4_raw_ids_needed--;
+                const char *next = priv->k4_raw_ids_needed ? "ID;" : "RVM;";
+                retval = write_block(RIGPORT(rig), (const unsigned char *)next,
+                                     strlen(next));
+                if (retval != RIG_OK) { return k4_stream_failure(rig, retval); }
+            }
+            continue;
+        }
+
+        if (strcmp(fence, "ID") == 0)
+        {
+            if (strcmp(frame, "ID017") != 0) { continue; }
+        }
+        else if (strlen(frame) != 8 || strncmp(frame, fence, 3) != 0
+                 || !isdigit((unsigned char)frame[3]) || !isdigit((unsigned char)frame[4])
+                 || frame[5] != '.' || !isdigit((unsigned char)frame[6])
+                 || !isdigit((unsigned char)frame[7])) { continue; }
+
+        priv->k4_raw_fence = NULL;
+        priv->k4_raw_fence_sent = false;
+        return RIG_OK;
+    }
+    return -RIG_EPROTO;
+}
+
+static int k4_prepare_stream_until(RIG *rig, int64_t deadline)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    if (priv->k4_stream_unusable) { return -RIG_EIO; }
+    if (!priv->k4_marker_pending && !priv->k4_raw_fence) { return RIG_OK; }
+
+    if (!deadline) { deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout; }
+    if (rig_monotonic_ms() >= deadline) { return -RIG_ETIMEOUT; }
+
+    if (priv->k4_raw_fence) { return k4_finish_raw(rig, deadline); }
+
+    return k4_drain_marker(rig, NULL, NULL, 0, deadline, 1);
+}
+
+static int k4_prepare_stream(RIG *rig)
+{
+    return k4_prepare_stream_until(rig, 0);
+}
+
+/* Classify before generic raw I/O writes a potentially overlapping reply.
+ * Only complete printable CAT frames can be followed by a new command. */
+static const char *k4_raw_fence(const unsigned char *send, int length, unsigned *ids_needed)
+{
+    unsigned ids = 0;
+    bool rvm = false, rvd = false;
+    int start = 0;
+
+    *ids_needed = 0;
+    if (length == 0) { return "ID"; }
+    if (!send || send[length - 1] != ';') { return NULL; }
+
+    for (int i = 0; i < length; i++)
+    {
+        if (send[i] < 0x20 || send[i] > 0x7e) { return NULL; }
+        if (send[i] != ';') { continue; }
+
+        const unsigned char *cmd = send + start;
+        int size = i - start;
+        if (size < 2 || !isalpha(cmd[0]) || !isalnum(cmd[1])) { return NULL; }
+        if (toupper(cmd[0]) == 'I' && toupper(cmd[1]) == 'D') { ids++; }
+        if (toupper(cmd[0]) == 'R' && toupper(cmd[1]) == 'V')
+        {
+            int selector = size == 3 ? toupper(cmd[2]) : 0;
+            if (selector != 'D') { rvm = true; }
+            if (selector != 'M') { rvd = true; }
+        }
+        start = i + 1;
+    }
+
+    if (!ids) { return "ID"; }
+    if (!rvm) { return "RVM"; }
+    if (!rvd) { return "RVD"; }
+
+    *ids_needed = ids + 1;
+    return "RVM";
+}
+
+static int k4_raw_prepare(RIG *rig, const unsigned char *send, int length)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int retval;
+
+    if (length < 0 || (length > 0 && !send)) { return -RIG_EINVAL; }
+    retval = k4_prepare_stream(rig);
+    if (retval == RIG_OK)
+    {
+        priv->k4_raw_fence = k4_raw_fence(send, length, &priv->k4_raw_ids_needed);
+    }
+    return retval;
+}
+
+static void k4_raw_complete(RIG *rig, int write_result)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    if (write_result != RIG_OK || !priv->k4_raw_fence)
+    {
+        k4_stream_failure(rig, -RIG_EIO);
+    }
+    else { k4_invalidate_observations(rig); }
+}
+
+static int k4_write_command(RIG *rig, const char *command)
+{
+    char buffer[KENWOOD_MAX_BUF_LEN];
+    int length = snprintf(buffer, sizeof(buffer), "%s;", command);
+    int retval;
+
+    if (length < 0 || length >= sizeof(buffer)) { return -RIG_EINVAL; }
+
+    retval = write_block(RIGPORT(rig), (const unsigned char *)buffer, length);
+    if (retval == RIG_OK && strcmp(command, "ID") == 0)
+    {
+        struct kenwood_priv_data *priv = STATE(rig)->priv;
+        priv->k4_marker_pending = true;
+    }
+    return retval == RIG_OK ? retval : k4_stream_failure(rig, retval);
+}
+
+static int k4_set_once(RIG *rig, const char *cmdstr)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int64_t deadline;
+    int retval;
+
+    if (priv->k4_stream_unusable) { return -RIG_EIO; }
+
+    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+    retval = k4_write_command(rig, cmdstr);
+    if (retval != RIG_OK) { return retval; }
+    retval = k4_write_command(rig, "ID");
+    if (retval != RIG_OK) { return retval; }
+
+    return k4_drain_marker(rig, NULL, NULL, 0, deadline, 0);
+}
+
+static int k4_query_reply(RIG *rig, const char *command, char *reply,
+                          size_t capacity, int64_t deadline)
+{
+    int retval = k4_write_command(rig, command);
+    if (retval != RIG_OK) { return retval; }
+
+    /* ID's response is itself the boundary; another ID would leave an orphan. */
+    if (strcmp(command, "ID") != 0)
+    {
+        retval = k4_write_command(rig, "ID");
+        if (retval != RIG_OK) { return retval; }
+    }
+
+    return k4_drain_marker(rig, command, reply, capacity, deadline, 0);
+}
+
+static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int64_t deadline;
+    char command[KENWOOD_MAX_BUF_LEN];
+    char reply[KENWOOD_MAX_BUF_LEN];
+    size_t length;
+    int retval;
+
+    if (!cmdstr || !data || !datasize) { return -RIG_EINVAL; }
+    length = strlen(cmdstr);
+    if (length && (cmdstr[length - 1] == ';' || cmdstr[length - 1] == '\r'))
+    { length--; }
+    if (!length || length >= sizeof(command) - 1
+            || memchr(cmdstr, ';', length) || memchr(cmdstr, '\r', length))
+    { return -RIG_EINVAL; }
+    memcpy(command, cmdstr, length);
+    command[length] = '\0';
+
+    if (strcmp(command, "IF") == 0 && priv->cache_start.tv_sec != 0
+            && elapsed_ms(&priv->cache_start, HAMLIB_ELAPSED_GET) < 500)
+    {
+        snprintf(data, datasize, "%s", priv->last_if_response);
+        return RIG_OK;
+    }
+
+    STATE(rig)->transaction_active = 1;
+    if (priv->is_emulation) { RIGPORT(rig)->post_write_delay = 0; }
+
+    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+    retval = k4_query_reply(rig, command, reply, sizeof(reply), deadline);
+    STATE(rig)->transaction_active = 0;
+
+    if (retval == RIG_OK)
+    {
+        snprintf(data, datasize, "%s", reply);
+        if (strcmp(command, "IF") == 0)
+        {
+            snprintf(priv->last_if_response, sizeof(priv->last_if_response),
+                     "%s", reply);
+            elapsed_ms(&priv->cache_start, HAMLIB_ELAPSED_SET);
+        }
+    }
+    else { k4_invalidate_observations(rig); }
+    return retval;
+}
+
+static int k4_read_value(RIG *rig, const char *cmdstr, char *data,
+                         size_t datasize, int64_t deadline)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int retval;
+
+    if (priv->k4_stream_unusable) { return -RIG_EIO; }
+
+    if (!deadline) { deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout; }
+    if (rig_monotonic_ms() >= deadline) { return -RIG_ETIMEOUT; }
+
+    retval = k4_write_command(rig, "ID");
+    if (retval != RIG_OK) { return retval; }
+
+    retval = k4_drain_marker(rig, NULL, NULL, 0, deadline, 0);
+    if (retval != RIG_OK) { return retval; }
+    if (rig_monotonic_ms() >= deadline) { return -RIG_ETIMEOUT; }
+
+    return k4_query_reply(rig, cmdstr, data, datasize, deadline);
+}
+
+int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr)
+{
+    int retval;
+
+    rig_lock(rig, 1);
+    retval = k4_prepare_stream(rig);
+    if (retval == RIG_OK) { retval = k4_set_once(rig, cmdstr); }
+    rig_lock(rig, 0);
+    return retval;
+}
+
+int kenwood_transaction_k4_read(RIG *rig, const char *cmdstr, char *data,
+                                size_t datasize)
+{
+    return kenwood_transaction_k4_read_until(rig, cmdstr, data, datasize, 0);
+}
+
+int kenwood_transaction_k4_read_until(RIG *rig, const char *cmdstr, char *data,
+                                      size_t datasize, int64_t deadline)
+{
+    int retval;
+    rig_lock(rig, 1);
+    retval = k4_prepare_stream_until(rig, deadline);
+    if (retval == RIG_OK)
+    {
+        retval = k4_read_value(rig, cmdstr, data, datasize, deadline);
+    }
+    rig_lock(rig, 0);
+    return retval;
 }
 
 
@@ -814,7 +1358,7 @@ rmode_t kenwood2rmode(unsigned char mode, const rmode_t mode_table[])
     return (mode_table[mode]);
 }
 
-char rmode2kenwood(rmode_t mode, const rmode_t mode_table[])
+int rmode2kenwood(rmode_t mode, const rmode_t mode_table[])
 {
     rig_debug(RIG_DEBUG_VERBOSE, "%s called, mode=%s\n", __func__,
               rig_strrmode(mode));
@@ -852,6 +1396,8 @@ int kenwood_init(RIG *rig)
 
     priv = rs->priv;
 
+    if (RIG_IS_K4) { rig_set_raw_hooks(rig, k4_raw_prepare, k4_raw_complete); }
+
     if (RIG_IS_XG3)
     {
         priv->verify_cmd[0] = caps->cmdtrm;
@@ -879,6 +1425,7 @@ int kenwood_init(RIG *rig)
             || rig->caps->rig_model == RIG_MODEL_TS140S
             || rig->caps->rig_model == RIG_MODEL_TS2000
             || rig->caps->rig_model == RIG_MODEL_TS440
+            || rig->caps->rig_model == RIG_MODEL_TS790
             || rig->caps->rig_model == RIG_MODEL_QRPLABS)
     {
         priv->has_ps = 0;
@@ -908,15 +1455,19 @@ int kenwood_init(RIG *rig)
 
     /* Set up voice memory parameters */
     priv->voice_mem_max = -1;
-    for (int i = 0; i < HAMLIB_CHANLSTSIZ && !RIG_IS_CHAN_END(rs->chan_list[i]); i++)
+
+    for (int i = 0; i < HAMLIB_CHANLSTSIZ
+            && !RIG_IS_CHAN_END(rs->chan_list[i]); i++)
     {
         if (rs->chan_list[i].type == RIG_MTYPE_VOICE)
         {
             priv->voice_mem_min = rs->chan_list[i].startc;
             priv->voice_mem_max = rs->chan_list[i].endc;
         }
+
         /* Do morse mem here */
     }
+
     if (priv->voice_mem_max > 0)
     {
         if (RIG_IS_TS890S || RIG_IS_TS990S)
@@ -953,6 +1504,8 @@ int kenwood_init(RIG *rig)
 int kenwood_cleanup(RIG *rig)
 {
     ENTERFUNC;
+
+    if (RIG_IS_K4) { rig_set_raw_hooks(rig, NULL, NULL); }
 
     free(STATE(rig)->priv);
     STATE(rig)->priv = NULL;
@@ -1151,7 +1704,12 @@ int kenwood_open(RIG *rig)
                   __func__, kenwood_id_string_list[i].id);
 
         // current vfo is rx_vfo
-        rig_get_vfo(rig, &STATE(rig)->rx_vfo);
+        vfo_t rx_vfo;
+
+        if (rig_get_vfo(rig, &rx_vfo) == RIG_OK)
+        {
+            rig_set_rx_vfo_state(rig, rx_vfo);
+        }
 
         if (kenwood_id_string_list[i].model == rig->caps->rig_model)
         {
@@ -1173,7 +1731,7 @@ int kenwood_open(RIG *rig)
                                                       it's not supported */
             }
 
-            if (!RIG_IS_THD74 && !RIG_IS_THD7A && !RIG_IS_TMD700)
+            if (!RIG_IS_THD74 && !RIG_IS_THD75 && !RIG_IS_THD7A && !RIG_IS_TMD700)
             {
                 int retval;
                 // call get_split to fill in current split and tx_vfo status
@@ -1305,12 +1863,14 @@ int kenwood_get_if(RIG *rig)
  */
 int kenwood_set_vfo(RIG *rig, vfo_t vfo)
 {
+    struct rig_cache_routing_snapshot routing;
     char cmdbuf[12];
     int retval;
     char vfo_function;
     struct kenwood_priv_data *priv = STATE(rig)->priv;
 
     ENTERFUNC;
+    rig_get_cache_routing_snapshot(rig, &routing);
     rig_debug(RIG_DEBUG_VERBOSE,
               "%s called vfo=%s, is_emulation=%d, curr_mode=%s\n", __func__, rig_strvfo(vfo),
               priv->is_emulation,  rig_strrmode(priv->curr_mode));
@@ -1329,7 +1889,7 @@ int kenwood_set_vfo(RIG *rig, vfo_t vfo)
 
 #if 0
 
-    if (STATE(rig)->current_vfo == vfo)
+    if (routing.current_vfo == vfo)
     {
         rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo already is %s...skipping\n", __func__,
                   rig_strvfo(vfo));
@@ -1353,19 +1913,19 @@ int kenwood_set_vfo(RIG *rig, vfo_t vfo)
         break;
 
     case RIG_VFO_TX:
-        vfo_function = STATE(rig)->tx_vfo == RIG_VFO_B ? '1' : '0';
+        vfo_function = routing.tx_vfo == RIG_VFO_B ? '1' : '0';
         break;
 
 #if 0 // VFO_RX really should NOT be VFO_CURR as VFO_CURR could be either VFO
 
     case RIG_VFO_RX:
-        vfo_function = STATE(rig)->rx_vfo == RIG_VFO_B ? '1' : '0';
+        vfo_function = routing.rx_vfo == RIG_VFO_B ? '1' : '0';
         break;
 #endif
 
     case RIG_VFO_CURR:
         HAMLIB_TRACE;
-        STATE(rig)->current_vfo = RIG_VFO_CURR;
+        rig_set_current_vfo_state(rig, RIG_VFO_CURR);
         RETURNFUNC(RIG_OK);
 
     default:
@@ -1402,9 +1962,13 @@ int kenwood_set_vfo(RIG *rig, vfo_t vfo)
     HAMLIB_TRACE;
     SNPRINTF(cmdbuf, sizeof(cmdbuf), "FR%c", vfo_function);
 
+    if (RIG_IS_TS50 || RIG_IS_TS790 || RIG_IS_TS940)
+    {
+        cmdbuf[1] = 'N';
+    }
     // as we change VFO we will change split to the other VFO
     // some rigs turn split off with FR command
-    if (priv->split)
+    else if (priv->split)
     {
         if (vfo_function == '0')
         {
@@ -1416,11 +1980,6 @@ int kenwood_set_vfo(RIG *rig, vfo_t vfo)
         }
     }
 
-    if (RIG_IS_TS50 || RIG_IS_TS940)
-    {
-        cmdbuf[1] = 'N';
-    }
-
     /* set RX VFO */
     retval = kenwood_transaction(rig, cmdbuf, NULL, 0);
 
@@ -1430,7 +1989,7 @@ int kenwood_set_vfo(RIG *rig, vfo_t vfo)
     }
 
     HAMLIB_TRACE;
-    STATE(rig)->current_vfo = vfo;
+    rig_set_current_vfo_state(rig, vfo);
 
     /* if FN command then there's no FT or FR */
     /* If split mode on, the don't change TxVFO */
@@ -1582,7 +2141,7 @@ int kenwood_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
         RETURNFUNC2(kenwood_transaction(rig, cmdbuf, NULL, 0));
     }
 
-    if (vfo == RIG_VFO_CURR) { vfo = STATE(rig)->current_vfo; }
+    if (vfo == RIG_VFO_CURR) { vfo = rig_get_current_vfo_state(rig); }
 
     if (vfo == RIG_VFO_TX || vfo == RIG_VFO_RX) { vfo = vfo_fixup(rig, vfo, split); }
 
@@ -1682,9 +2241,8 @@ int kenwood_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
     tsplit = RIG_SPLIT_OFF; // default in case rig does not set split status
     retval = rig_get_split_vfo(rig, vfo, &tsplit, &tx_vfo);
 
-    priv->split = CACHE(rig)->split = split;
-    CACHE(rig)->split_vfo = txvfo;
-    elapsed_ms(&CACHE(rig)->time_split, HAMLIB_ELAPSED_SET);
+    priv->split = split;
+    rig_set_cache_split(rig, split, txvfo);
 
     // and it should be OK to do a SPLIT_OFF at any time so we won's skip that
     if (retval == RIG_OK && split == RIG_SPLIT_ON && tsplit == RIG_SPLIT_ON)
@@ -1698,13 +2256,18 @@ int kenwood_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
 
     /* set TX VFO */
     // if turning on split need to do some VFOB setup on Elecraft rigs to avoid SPLIT N/A and ER59 messages
-    if (rig->caps->rig_model ==
-            RIG_MODEL_K4 //  Elecraft needs VFOB to be same band as VFOA
-            || rig->caps->rig_model == RIG_MODEL_K3
-            || rig->caps->rig_model == RIG_MODEL_KX2
-            || rig->caps->rig_model == RIG_MODEL_KX3)
+    if (split == RIG_SPLIT_ON
+            && (rig->caps->rig_model == RIG_MODEL_K4
+                || rig->caps->rig_model == RIG_MODEL_K3
+                || rig->caps->rig_model == RIG_MODEL_KX2
+                || rig->caps->rig_model == RIG_MODEL_KX3))
     {
-        rig_set_freq(rig, RIG_VFO_B, CACHE(rig)->freqMainA);
+        freq_t freq_main_a;
+        int cache_retval = rig_get_cache_freq(rig, RIG_VFO_A, &freq_main_a, NULL);
+
+        if (cache_retval != RIG_OK) { RETURNFUNC2(cache_retval); }
+
+        rig_set_freq(rig, RIG_VFO_B, freq_main_a);
     }
 
     if (retval != RIG_OK)
@@ -1713,8 +2276,8 @@ int kenwood_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
     }
 
     /* Remember whether split is on, for kenwood_set_vfo */
-    priv->split = CACHE(rig)->split = split;
-    elapsed_ms(&CACHE(rig)->time_split, HAMLIB_ELAPSED_SET);
+    priv->split = split;
+    rig_set_cache_split(rig, split, txvfo);
 
     RETURNFUNC2(RIG_OK);
 }
@@ -1762,6 +2325,8 @@ int kenwood_get_split_vfo_if(RIG *rig, vfo_t rxvfo, split_t *split,
     int retval;
     struct rig_state *rs = STATE(rig);
     struct kenwood_priv_data *priv = rs->priv;
+    struct rig_cache_routing_snapshot routing;
+    vfo_t rx_vfo;
 
     ENTERFUNC;
 
@@ -1776,6 +2341,9 @@ int kenwood_get_split_vfo_if(RIG *rig, vfo_t rxvfo, split_t *split,
     {
         RETURNFUNC(retval);
     }
+
+    rig_get_cache_routing_snapshot(rig, &routing);
+    rx_vfo = routing.current_vfo;
 
     switch (priv->info[32])
     {
@@ -1803,43 +2371,41 @@ int kenwood_get_split_vfo_if(RIG *rig, vfo_t rxvfo, split_t *split,
     switch (priv->info[30])
     {
     case '0':
-        rs->rx_vfo = STATE(rig)->current_vfo;
-
-        if (rs->rx_vfo == RIG_VFO_A)
+        if (rx_vfo == RIG_VFO_A)
         {
             HAMLIB_TRACE;
-            *txvfo = rs->tx_vfo = priv->tx_vfo = (*split
-                                                  && !transmitting) ? RIG_VFO_B : RIG_VFO_A;
+            *txvfo = priv->tx_vfo = (*split
+                                     && !transmitting) ? RIG_VFO_B : RIG_VFO_A;
         }
-        else if (rs->rx_vfo == RIG_VFO_B)
+        else if (rx_vfo == RIG_VFO_B)
         {
             HAMLIB_TRACE;
-            *txvfo = rs->tx_vfo = priv->tx_vfo = (*split
-                                                  && !transmitting) ? RIG_VFO_B : RIG_VFO_A;
+            *txvfo = priv->tx_vfo = (*split
+                                     && !transmitting) ? RIG_VFO_B : RIG_VFO_A;
         }
-        else if (rs->rx_vfo == RIG_VFO_CURR)
+        else if (rx_vfo == RIG_VFO_CURR)
         {
             HAMLIB_TRACE;
-            *txvfo = rs->tx_vfo = priv->tx_vfo = (*split
-                                                  && !transmitting) ? RIG_VFO_B : RIG_VFO_A;
+            *txvfo = priv->tx_vfo = (*split
+                                     && !transmitting) ? RIG_VFO_B : RIG_VFO_A;
         }
         else
         {
             rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown rx_vfo=%s\n", __func__, __LINE__,
-                      rig_strvfo(rs->rx_vfo));
+                      rig_strvfo(rx_vfo));
             *txvfo = RIG_VFO_A; // pick a default
-            rs->rx_vfo = priv->tx_vfo = RIG_VFO_A;
+            rx_vfo = priv->tx_vfo = RIG_VFO_A;
         }
 
         break;
 
     case '1':
-        if (rs->rx_vfo == RIG_VFO_A)
+        if (rx_vfo == RIG_VFO_A)
         {
             HAMLIB_TRACE;
             *txvfo = priv->tx_vfo = (*split && !transmitting) ? RIG_VFO_A : RIG_VFO_B;
         }
-        else if (rs->rx_vfo == RIG_VFO_B)
+        else if (rx_vfo == RIG_VFO_B)
         {
             HAMLIB_TRACE;
             *txvfo = priv->tx_vfo = (*split && !transmitting) ? RIG_VFO_B : RIG_VFO_A;
@@ -1847,9 +2413,9 @@ int kenwood_get_split_vfo_if(RIG *rig, vfo_t rxvfo, split_t *split,
         else
         {
             rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown rx_vfo=%s\n", __func__, __LINE__,
-                      rig_strvfo(rs->rx_vfo));
+                      rig_strvfo(rx_vfo));
             *txvfo = RIG_VFO_A; // pick a default
-            rs->rx_vfo = RIG_VFO_A;
+            rx_vfo = RIG_VFO_A;
         }
 
         break;
@@ -1866,6 +2432,7 @@ int kenwood_get_split_vfo_if(RIG *rig, vfo_t rxvfo, split_t *split,
     }
 
     priv->tx_vfo = *txvfo;
+    rig_set_split_routing_state(rig, *split, rx_vfo, *txvfo);
     rig_debug(RIG_DEBUG_VERBOSE, "%s: priv->tx_vfo=%s, split=%d\n", __func__,
               rig_strvfo(priv->tx_vfo), *split);
     RETURNFUNC(RIG_OK);
@@ -1910,10 +2477,16 @@ int kenwood_get_vfo_if(RIG *rig, vfo_t *vfo)
     switch (priv->info[30])
     {
     case '0':
-        *vfo = rs->rx_vfo = rs->tx_vfo = priv->tx_vfo =
-                                             split_and_transmitting ? RIG_VFO_B : RIG_VFO_A;
+        *vfo = priv->tx_vfo =
+                   split_and_transmitting ? RIG_VFO_B : RIG_VFO_A;
+        rig_set_rx_vfo_state(rig, *vfo);
+        rig_set_tx_vfo_state(rig, *vfo);
 
-        if (priv->info[32] == '1') { priv->tx_vfo = rs->tx_vfo = RIG_VFO_B; }
+        if (priv->info[32] == '1')
+        {
+            priv->tx_vfo = RIG_VFO_B;
+            rig_set_tx_vfo_state(rig, RIG_VFO_B);
+        }
 
         break;
 
@@ -1953,7 +2526,7 @@ int kenwood_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
               rig_strvfo(vfo), freq);
 
     tvfo = (vfo == RIG_VFO_CURR
-            || vfo == RIG_VFO_VFO) ? STATE(rig)->current_vfo : vfo;
+            || vfo == RIG_VFO_VFO) ? rig_get_current_vfo_state(rig) : vfo;
 
     rig_debug(RIG_DEBUG_TRACE, "%s: tvfo=%s\n", __func__, rig_strvfo(tvfo));
 
@@ -2113,7 +2686,7 @@ int kenwood_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     }
 
     tvfo = (vfo == RIG_VFO_CURR
-            || vfo == RIG_VFO_VFO) ? STATE(rig)->current_vfo : vfo;
+            || vfo == RIG_VFO_VFO) ? rig_get_current_vfo_state(rig) : vfo;
 
     if (RIG_VFO_CURR == tvfo)
     {
@@ -2218,14 +2791,20 @@ int kenwood_get_rit_new(RIG *rig, vfo_t vfo, shortfreq_t *rit)
     char rfbuf[10];
 
     ENTERFUNC;
+
     if (!rit) { RETURNFUNC(-RIG_EINVAL); }
+
     retval = kenwood_safe_transaction(rig, "RF", rfbuf, sizeof rfbuf, 7);
+
     if (retval != RIG_OK) {RETURNFUNC(retval); }
+
     tempf = atoi(rfbuf + 3);
+
     if (rfbuf[2] == '1')
     {
         tempf = -tempf;
     }
+
     *rit = tempf;
     RETURNFUNC(RIG_OK);
 }
@@ -2337,13 +2916,18 @@ int kenwood_set_rit_new(RIG *rig, vfo_t vfo, shortfreq_t rit)
     char rdbuf[10];
 
     ENTERFUNC;
+
     if (labs(rit) > 9999) { RETURNFUNC(-RIG_EINVAL); }
+
     retval = kenwood_get_rit_new(rig, vfo, &oldrit);
+
     if (retval != RIG_OK) { RETURNFUNC(retval); }
+
     if (rit == oldrit)  // if the new value is the same
     {
         RETURNFUNC(RIG_OK); // Nothing to do
     }
+
     diff = rit - oldrit;
     SNPRINTF(rdbuf, sizeof rdbuf, "R%c%05d;", diff < 0 ? 'D' : 'U', abs(diff));
     retval = kenwood_transaction(rig, rdbuf, NULL, 0);
@@ -2466,7 +3050,7 @@ static int kenwood_set_filter_width(RIG *rig, rmode_t mode, pbwidth_t width)
 int kenwood_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
     char c;
-    char kmode;
+    int kmode;
     char buf[6];
     char data_mode = '0';
     char *data_cmd = "DA";
@@ -2479,7 +3063,7 @@ int kenwood_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     rig_debug(RIG_DEBUG_VERBOSE,
               "%s called, vfo=%s, mode=%s, width=%d, curr_vfo=%s\n", __func__,
               rig_strvfo(vfo), rig_strrmode(mode), (int)width,
-              rig_strvfo(STATE(rig)->current_vfo));
+              rig_strvfo(rig_get_current_vfo_state(rig)));
 
     // we won't set opposite VFO if the mode is the same as requested
     // setting VFOB mode requires split modifications which cause VFO flashing
@@ -2591,12 +3175,7 @@ int kenwood_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     }
     else if (RIG_IS_TS990S)
     {
-        /* The TS990s has targetable read mode but can only set the mode
-           of the current VFO :( So we need to toggle the operating VFO
-           to set the "back" VFO mode. This is done here rather than not
-           setting caps.targetable_vfo to not include
-           RIG_TARGETABLE_MODE since the toggle is not required for
-           reading the mode. */
+        /* OM reads address either band, but writes affect the operating band. */
         vfo_t curr_vfo;
 
         err = kenwood_get_vfo_main_sub(rig, &curr_vfo);
@@ -2613,16 +3192,16 @@ int kenwood_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         SNPRINTF(buf, sizeof(buf), "OM0%c", c);  /* target vfo is ignored */
         err = kenwood_transaction(rig, buf, NULL, 0);
 
-        if (err == RIG_OK && vfo != RIG_VFO_CURR && vfo != curr_vfo)
+        if (vfo != RIG_VFO_CURR && vfo != curr_vfo)
         {
             int err2;
 
             err2 = kenwood_set_vfo_main_sub(rig, curr_vfo);
 
-            if (err2 != RIG_OK) { RETURNFUNC2(err2); }
+            if (err == RIG_OK) { err = err2; }
         }
 
-        return RIG_OK;
+        RETURNFUNC2(err);
     }
     else
     {
@@ -2668,7 +3247,7 @@ int kenwood_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     if (vfo == RIG_VFO_CURR)
     {
         HAMLIB_TRACE;
-        vfo = STATE(rig)->current_vfo;
+        vfo = rig_get_current_vfo_state(rig);
     }
 
     if ((vfo & (RIG_VFO_A | RIG_VFO_MAIN)) && ((priv->datamodeA ==  0 && datamode)
@@ -2846,7 +3425,7 @@ int kenwood_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     struct kenwood_priv_caps *caps = kenwood_caps(rig);
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called, curr_vfo=%s\n", __func__,
-              rig_strvfo(STATE(rig)->current_vfo));
+              rig_strvfo(rig_get_current_vfo_state(rig)));
 
     if (!mode || !width)
     {
@@ -2858,7 +3437,7 @@ int kenwood_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     /* only need to get it if it has to be initialized */
     if (priv->curr_mode > 0 && priv->is_emulation && vfo == RIG_VFO_B)
     {
-        STATE(rig)->current_vfo = RIG_VFO_A;
+        rig_set_current_vfo_state(rig, RIG_VFO_A);
         RETURNFUNC2(RIG_OK);
     }
 
@@ -3052,7 +3631,7 @@ int kenwood_get_mode_if(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
  * to 0 and 255 will result in the minimum and maximum values being set
  * If a rig doesn't behave this way then customize inside that rig's backend
 */
-static int kenwood_get_micgain_minmax(RIG *rig, int *micgain_now,
+static int kenwood_get_micgain_minmax_unlocked(RIG *rig, int *micgain_now,
                                       int *micgain_min,
                                       int *micgain_max,
                                       int restore)
@@ -3067,12 +3646,19 @@ static int kenwood_get_micgain_minmax(RIG *rig, int *micgain_now,
     char *cmd = "MG;MG000;MG;MG255;MG;MG000;";
     int n;
     struct hamlib_port *rp = RIGPORT(rig);
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
 
     ENTERFUNC;
 
+    if (RIG_IS_K4 && priv->k4_stream_unusable) { RETURNFUNC(-RIG_EIO); }
+
     retval = write_block(rp, (unsigned char *) cmd, strlen(cmd));
 
-    if (retval != RIG_OK) { RETURNFUNC(retval); }
+    if (retval != RIG_OK)
+    {
+        if (RIG_IS_K4) { k4_stream_failure(rig, retval); }
+        RETURNFUNC(retval);
+    }
 
     retval = read_string(rp, (unsigned char *) levelbuf, sizeof(levelbuf),
                          NULL, 0, 1, 1);
@@ -3083,6 +3669,7 @@ static int kenwood_get_micgain_minmax(RIG *rig, int *micgain_now,
     {
         rig_debug(RIG_DEBUG_ERR, "%s: expected 19, got %d in '%s'\n", __func__, retval,
                   levelbuf);
+        if (RIG_IS_K4) { k4_stream_failure(rig, -RIG_EPROTO); }
         RETURNFUNC(-RIG_EPROTO);
     }
 
@@ -3092,6 +3679,7 @@ static int kenwood_get_micgain_minmax(RIG *rig, int *micgain_now,
     {
         rig_debug(RIG_DEBUG_ERR, "%s: count not parse 3 values from '%s'\n", __func__,
                   levelbuf);
+        if (RIG_IS_K4) { k4_stream_failure(rig, -RIG_EPROTO); }
         RETURNFUNC(-RIG_EPROTO);
     }
 
@@ -3107,13 +3695,28 @@ static int kenwood_get_micgain_minmax(RIG *rig, int *micgain_now,
     RETURNFUNC(RIG_OK);
 }
 
+static int kenwood_get_micgain_minmax(RIG *rig, int *micgain_now,
+                                      int *micgain_min, int *micgain_max, int restore)
+{
+    int retval;
+    if (RIG_IS_K4) { rig_lock(rig, 1); }
+    retval = RIG_IS_K4 ? k4_prepare_stream(rig) : RIG_OK;
+    if (retval == RIG_OK)
+    {
+        retval = kenwood_get_micgain_minmax_unlocked(
+                     rig, micgain_now, micgain_min, micgain_max, restore);
+    }
+    if (RIG_IS_K4) { rig_lock(rig, 0); }
+    return retval;
+}
+
 /* kenwood_get_power_minmax
  * Kenwood rigs have different power levels by mode and by rig
  * This routine relies on the idea that setting the power
  * to 0 and 255 will result in the minimum and maximum values being set
  * If a rig doesn't behave this way then customize inside that rig's backend
 */
-static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
+static int kenwood_get_power_minmax_unlocked(RIG *rig, int *power_now, int *power_min,
                                     int *power_max,
                                     int restore)
 {
@@ -3128,10 +3731,16 @@ static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
     // we batch these commands together for speed
     char *cmd;
     int n;
+    int cache_ms;
+    int timeout_ms;
+    ptt_t ptt;
     struct rig_state *rs = STATE(rig);
     struct hamlib_port *rp = RIGPORT(rig);
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
 
     ENTERFUNC;
+
+    if (RIG_IS_K4 && priv->k4_stream_unusable) { RETURNFUNC(-RIG_EIO); }
 
     if (power_now == NULL || power_min == NULL) { simple_PC = 1; }
 
@@ -3176,7 +3785,9 @@ static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
     }
 
     // Don't do this if PTT is on...don't want to max out power!!
-    if (CACHE(rig)->ptt == RIG_PTT_ON)
+    rig_get_cache_ptt(rig, &ptt, &cache_ms, &timeout_ms);
+
+    if (ptt == RIG_PTT_ON)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: ptt on so not checking min/max power levels\n",
                   __func__);
@@ -3192,7 +3803,11 @@ static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
 
     retval = write_block(rp, (unsigned char *) cmd, strlen(cmd));
 
-    if (retval != RIG_OK) { RETURNFUNC(retval); }
+    if (retval != RIG_OK)
+    {
+        if (RIG_IS_K4) { k4_stream_failure(rig, retval); }
+        RETURNFUNC(retval);
+    }
 
     if (RIG_IS_TS890S || RIG_IS_TS480 || simple_PC)
     {
@@ -3215,6 +3830,7 @@ static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
                   expected_length,
                   retval,
                   levelbuf);
+        if (RIG_IS_K4) { k4_stream_failure(rig, -RIG_EPROTO); }
         RETURNFUNC(-RIG_EPROTO);
     }
 
@@ -3226,6 +3842,7 @@ static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
         {
             rig_debug(RIG_DEBUG_ERR, "%s: count not parse 1 value from '%s'\n", __func__,
                       levelbuf);
+            if (RIG_IS_K4) { k4_stream_failure(rig, -RIG_EPROTO); }
             RETURNFUNC(-RIG_EPROTO);
         }
     }
@@ -3237,6 +3854,7 @@ static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
         {
             rig_debug(RIG_DEBUG_ERR, "%s: count not parse 3 values from '%s'\n", __func__,
                       levelbuf);
+            if (RIG_IS_K4) { k4_stream_failure(rig, -RIG_EPROTO); }
             RETURNFUNC(-RIG_EPROTO);
         }
 
@@ -3258,6 +3876,21 @@ static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
     }
 
     RETURNFUNC(RIG_OK);
+}
+
+static int kenwood_get_power_minmax(RIG *rig, int *power_now, int *power_min,
+                                    int *power_max, int restore)
+{
+    int retval;
+    if (RIG_IS_K4) { rig_lock(rig, 1); }
+    retval = RIG_IS_K4 ? k4_prepare_stream(rig) : RIG_OK;
+    if (retval == RIG_OK)
+    {
+        retval = kenwood_get_power_minmax_unlocked(
+                     rig, power_now, power_min, power_max, restore);
+    }
+    if (RIG_IS_K4) { rig_lock(rig, 0); }
+    return retval;
 }
 
 static int kenwood_find_slope_filter_for_frequency(RIG *rig, vfo_t vfo,
@@ -3580,7 +4213,7 @@ int kenwood_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 
     case RIG_LEVEL_SLOPE_HIGH:
         retval = kenwood_find_slope_filter_for_frequency(rig, vfo,
-                 caps->slope_filter_high, val.i, &kenwood_val);
+            caps->slope_filter_high, val.i, &kenwood_val);
 
         if (retval != RIG_OK)
         {
@@ -3599,7 +4232,7 @@ int kenwood_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 
     case RIG_LEVEL_SLOPE_LOW:
         retval = kenwood_find_slope_filter_for_frequency(rig, vfo,
-                 caps->slope_filter_low, val.i, &kenwood_val);
+            caps->slope_filter_low, val.i, &kenwood_val);
 
         if (retval != RIG_OK)
         {
@@ -3930,7 +4563,7 @@ int kenwood_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
                 if (rs->attenuator[i] == 0)
                 {
                     rig_debug(RIG_DEBUG_ERR, "%s: "
-                              "unexpected att level %d\n",
+                                             "unexpected att level %d\n",
                               __func__, lvl);
                     RETURNFUNC(-RIG_EPROTO);
                 }
@@ -3967,7 +4600,7 @@ int kenwood_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
                 if (rs->preamp[i] == 0)
                 {
                     rig_debug(RIG_DEBUG_ERR, "%s: "
-                              "unexpected preamp level %d\n",
+                                             "unexpected preamp level %d\n",
                               __func__, lvl);
                     RETURNFUNC(-RIG_EPROTO);
                 }
@@ -3983,7 +4616,7 @@ int kenwood_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         else
         {
             rig_debug(RIG_DEBUG_ERR, "%s: "
-                      "unexpected preamp char '%c'\n",
+                                     "unexpected preamp char '%c'\n",
                       __func__, lvlbuf[2]);
             RETURNFUNC(-RIG_EPROTO);
         }
@@ -4013,7 +4646,7 @@ int kenwood_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
         priv->power_min = 0; // our return scale is 0-max to match the input scale
         val->f = (priv->power_now - priv->power_min) / (float)(priv->power_max -
-                 priv->power_min);
+            priv->power_min);
         RETURNFUNC(RIG_OK);
     }
 
@@ -4144,7 +4777,7 @@ int kenwood_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
         vali = val->i;
         val->f = (vali - priv->micgain_min) / (float)(priv->micgain_max -
-                 priv->micgain_min);
+            priv->micgain_min);
         RETURNFUNC(RIG_OK);
     }
 
@@ -4172,7 +4805,7 @@ int kenwood_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         value = atoi(&lvlbuf[2]);
 
         retval = kenwood_find_slope_filter_for_value(rig, vfo, caps->slope_filter_low,
-                 value, &val->i);
+            value, &val->i);
 
         if (retval != RIG_OK)
         {
@@ -4202,7 +4835,7 @@ int kenwood_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         value = atoi(&lvlbuf[2]);
 
         retval = kenwood_find_slope_filter_for_value(rig, vfo, caps->slope_filter_high,
-                 value, &val->i);
+            value, &val->i);
 
         if (retval != RIG_OK)
         {
@@ -5294,6 +5927,7 @@ int kenwood_set_trn(RIG *rig, int trn)
 
     case RIG_MODEL_THD7A:
     case RIG_MODEL_THD74:
+    case RIG_MODEL_THD75:
         RETURNFUNC(kenwood_transaction(rig, (trn == RIG_TRN_RIG) ? "AI 1" : "AI 0", buf,
                                        sizeof buf));
 
@@ -5325,7 +5959,7 @@ int kenwood_get_trn(RIG *rig, int *trn)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (RIG_IS_THD74 || RIG_IS_THD7A || RIG_IS_TMD700)
+    if (RIG_IS_THD74 || RIG_IS_THD75 || RIG_IS_THD7A || RIG_IS_TMD700)
     {
         retval = kenwood_safe_transaction(rig, "AI", trnbuf, 6, 4);
     }
@@ -5339,7 +5973,7 @@ int kenwood_get_trn(RIG *rig, int *trn)
         RETURNFUNC(retval);
     }
 
-    if (RIG_IS_THD74 || RIG_IS_THD7A || RIG_IS_TMD700)
+    if (RIG_IS_THD74 || RIG_IS_THD75 || RIG_IS_THD7A || RIG_IS_TMD700)
     {
         *trn = trnbuf[3] != '0' ? RIG_TRN_RIG : RIG_TRN_OFF;
     }
@@ -5354,11 +5988,13 @@ int kenwood_get_trn(RIG *rig, int *trn)
 /*
  * kenwood_set_powerstat
  */
-int kenwood_set_powerstat(RIG *rig, powerstat_t status)
+static int kenwood_set_powerstat_unlocked(RIG *rig, powerstat_t status)
 {
     int retval;
     struct hamlib_port *rp = RIGPORT(rig);
     struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    if (RIG_IS_K4 && priv->k4_stream_unusable) { return -RIG_EIO; }
 
     if ((priv->is_k3 || priv->is_k3s) && status == RIG_POWER_ON)
     {
@@ -5376,7 +6012,11 @@ int kenwood_set_powerstat(RIG *rig, powerstat_t status)
     {
         // When powering on a Kenwood rig needs dummy bytes to wake it up,
         // then wait at least 200ms and within 2 seconds issue the power-on command again
-        write_block(rp, (unsigned char *) "PS1;", 4);
+        retval = write_block(rp, (unsigned char *) "PS1;", 4);
+        if (RIG_IS_K4 && retval != RIG_OK)
+        {
+            return k4_stream_failure(rig, retval);
+        }
         hl_usleep(500000);
     }
 
@@ -5417,10 +6057,20 @@ int kenwood_set_powerstat(RIG *rig, powerstat_t status)
     RETURNFUNC2(retval);
 }
 
+int kenwood_set_powerstat(RIG *rig, powerstat_t status)
+{
+    int retval;
+    if (RIG_IS_K4) { rig_lock(rig, 1); }
+    retval = RIG_IS_K4 ? k4_prepare_stream(rig) : RIG_OK;
+    if (retval == RIG_OK) { retval = kenwood_set_powerstat_unlocked(rig, status); }
+    if (RIG_IS_K4) { rig_lock(rig, 0); }
+    return retval;
+}
+
 /*
  * kenwood_get_powerstat
  */
-int kenwood_get_powerstat(RIG *rig, powerstat_t *status)
+static int kenwood_get_powerstat_unlocked(RIG *rig, powerstat_t *status)
 {
     char pwrbuf[6];
     int result;
@@ -5428,6 +6078,8 @@ int kenwood_get_powerstat(RIG *rig, powerstat_t *status)
     struct kenwood_priv_data *priv = STATE(rig)->priv;
 
     ENTERFUNC;
+
+    if (RIG_IS_K4 && priv->k4_stream_unusable) { RETURNFUNC(-RIG_EIO); }
 
     if (!priv->has_ps)
     {
@@ -5488,8 +6140,9 @@ int kenwood_get_powerstat(RIG *rig, powerstat_t *status)
     // Kenwood rigs in powered-off state require the PS command to be sent
     // after waiting for at least 200ms and within 2 seconds after dummy data
     hl_usleep(500000);
-    // Discard any unsolicited data
-    rig_flush(rp);
+    /* K4 retries must drain their outstanding marker instead of flushing it. */
+    if (RIG_IS_K4 && priv->k4_stream_unusable) { RETURNFUNC(-RIG_EIO); }
+    if (!RIG_IS_K4) { rig_flush(rp); }
 
     result = kenwood_safe_transaction(rig, "PS", pwrbuf, 6, 3);
 
@@ -5501,6 +6154,16 @@ int kenwood_get_powerstat(RIG *rig, powerstat_t *status)
     *status = pwrbuf[2] == '0' ? RIG_POWER_OFF : RIG_POWER_ON;
 
     RETURNFUNC(RIG_OK);
+}
+
+int kenwood_get_powerstat(RIG *rig, powerstat_t *status)
+{
+    int retval;
+    if (RIG_IS_K4) { rig_lock(rig, 1); }
+    retval = RIG_IS_K4 ? k4_prepare_stream(rig) : RIG_OK;
+    if (retval == RIG_OK) { retval = kenwood_get_powerstat_unlocked(rig, status); }
+    if (RIG_IS_K4) { rig_lock(rig, 0); }
+    return retval;
 }
 
 /*
@@ -5624,7 +6287,7 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
             break;
 
         case RIG_MODEL_TS590S:
-        //??case RIG_MODEL_TS590SG:
+            //??case RIG_MODEL_TS590SG:
             /* The command must consist of 28 bytes right aligned.
              * See https://github.com/Hamlib/Hamlib/issues/1634
              */
@@ -5638,11 +6301,13 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         case RIG_MODEL_TS990S:
             // Variable message length only on newer firmware
             priv = STATE(rig)->priv;
+
             if (priv->fw_rev_uint >= 110)
             {
                 SNPRINTF(morsebuf, sizeof morsebuf, "KY2%s", m2);
                 break;
             }
+
             HL_FALLTHROUGH
 
         default:
@@ -5686,12 +6351,14 @@ int kenwood_send_voice_mem(RIG *rig, vfo_t vfo, int bank)
 
     if (bank < priv->voice_mem_min || bank > priv->voice_mem_max)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: Voice channels from %d to %d, %d out of range\n", __func__,
+        rig_debug(RIG_DEBUG_ERR, "%s: Voice channels from %d to %d, %d out of range\n",
+                  __func__,
                   (int)priv->voice_mem_min, (int)priv->voice_mem_max, bank);
         RETURNFUNC(-RIG_EINVAL);
     }
 
     if (!priv->voice_mem_start) { RETURNFUNC(-RIG_EINTERNAL); }
+
     SNPRINTF(cmd, sizeof(cmd), priv->voice_mem_start, bank);
 
     priv->voice_bank = bank;
@@ -6014,7 +6681,7 @@ int kenwood_get_channel(RIG *rig, vfo_t vfo, channel_t *chan, int read_only)
 int kenwood_set_channel(RIG *rig, vfo_t vfo, const channel_t *chan)
 {
     char buf[128];
-    char mode, tx_mode = 0;
+    int mode, tx_mode = 0;
     char bank = ' ';
     int err;
     int tone = 0;
@@ -6394,7 +7061,7 @@ DECLARE_PROBERIG_BACKEND(kenwood)
     {
         idbuf[7] = '\0';
         rig_debug(RIG_DEBUG_VERBOSE, "probe_kenwood: protocol error, "
-                  " expected %d, received %d: %s\n",
+                                     " expected %d, received %d: %s\n",
                   6, id_len, idbuf);
         port->write_delay = write_delay;
         port->retry = retry;
@@ -6408,7 +7075,7 @@ DECLARE_PROBERIG_BACKEND(kenwood)
         if (!strncmp(kenwood_id_string_list[i].id, idbuf + 2, 16))
         {
             rig_debug(RIG_DEBUG_VERBOSE, "probe_kenwood: "
-                      "found %s\n", idbuf + 2);
+                                         "found %s\n", idbuf + 2);
 
             if (cfunc)
             {
@@ -6467,7 +7134,7 @@ DECLARE_PROBERIG_BACKEND(kenwood)
         if (kenwood_id_list[i].id == k_id)
         {
             rig_debug(RIG_DEBUG_VERBOSE, "probe_kenwood: "
-                      "found %03d\n", k_id);
+                                         "found %03d\n", k_id);
 
             if (cfunc)
             {
@@ -6483,8 +7150,8 @@ DECLARE_PROBERIG_BACKEND(kenwood)
      * update kenwood_id_list[]!
      */
     rig_debug(RIG_DEBUG_WARN, "probe_kenwood: found unknown device "
-              "with ID %03d, please report to Hamlib "
-              "developers.\n", k_id);
+                              "with ID %03d, please report to Hamlib "
+                              "developers.\n", k_id);
 
     rig_debug(RIG_DEBUG_TRACE, "%s: post_write_delay=%d\n", __func__,
               port->post_write_delay);
@@ -6531,6 +7198,7 @@ DECLARE_INITRIG_BACKEND(kenwood)
     rig_register(&thd7a_caps);
     rig_register(&thd72a_caps);
     rig_register(&thd74_caps);
+    rig_register(&thd75_caps);
     rig_register(&thf7e_caps);
     rig_register(&thg71_caps);
     rig_register(&tmv7_caps);

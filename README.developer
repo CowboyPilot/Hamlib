@@ -92,11 +92,12 @@ $ tree -L 1
 ├── Segfault-award
 ├── simulators
 ├── src
+├── test
 ├── tests
 ├── THANKS
 └── VFOs.txt
 
-18 directories, 32 files
+19 directories, 32 files
 
 
 1. Building
@@ -341,7 +342,10 @@ The '--prefix' option to 'configure' is optional and not shown as it defaults to
 /usr/local away from distribution installed packages.  The 'CFLAGS="-g -O0"'
 environment variable generates less optimized binaries with the '-O0'  while the
 '-g' option adds debugging info which can be changed to -ggdb to generate
-debugging info for gdb.
+debugging info for gdb, then you need to run gdb using libtool passing as
+arguments the wrapper script and any needed option and command:
+    libtool --mode=execute gdb --args tests/rigctl --model ...
+
 
 Additionally, you may want to add the '--with-perl-binding' or
 '--with-python-binding' or '--with-tcl-binding' or '--with-lua-binding' if you
@@ -368,6 +372,43 @@ Some basic testing is accomplished with the 'make check' target which will run a
 few predetermined tests using the 'dummy' (rig model 1) backend and some other
 Hamlib functions in the build tree. This is a basic sanity check and cannot test
 all backends.
+
+'make check' also runs the unit and integration tests in the test/ directory.
+That directory is the home for all suites based on acutest, a single-header
+test framework vendored as test/acutest.h that adds no build dependency; the
+suites there currently cover the data streaming subsystem, and new tests for
+any subsystem belong there too (the recipe for adding a suite is at the top
+of test/Makefile.am). Some suites start a real rigctld or a device simulator
+as a child process, which requires a POSIX host; they are skipped elsewhere.
+Run a single suite directly from the build tree, e.g. './test/test_stream_api',
+with '--list' to see its cases.
+
+The automake test harness prints one PASS/FAIL line per suite and captures
+each suite's complete output (per-case results and diagnostics) into
+test/<suite>.log, dumping the log of any failing suite. The suites run at
+RIG_DEBUG_WARN by default; set RIG_TEST_DEBUG=1 in the environment to run
+them (and any rigctld child daemons they spawn) at TRACE level when
+debugging a failure.
+
+The streaming subsystem itself is documented at the top of the source tree:
+HAMLIB_STREAMING.md (protocol and API design, including the native/effective
+capability model and format conversion) and HAMLIB_STREAMING_BACKEND_GUIDE.md
+(adding streaming support to a backend). In short: a backend declares only
+its hardware-native formats, sample rates and channel counts in stream_caps;
+the frontend derives the wider effective set it advertises to applications
+and installs any needed conversion at stream open
+(rig_stream_get_conversions() reports what runs on a stream, and an
+application that needs a stage served natively lists it in
+rig_stream_config.require_native to have the open refused instead).
+
+The streaming subsystem itself is documented at the top of the source tree:
+HAMLIB_STREAMING.md (protocol and API design, including the native/effective
+capability model and format conversion) and HAMLIB_STREAMING_BACKEND_GUIDE.md
+(adding streaming support to a backend). In short: a backend declares only
+its hardware-native formats, sample rates and channel counts in stream_caps;
+the frontend derives the wider effective set it advertises to applications
+and installs any needed conversion at stream open
+(rig_stream_get_conversions() reports what runs on a stream).
 
 Likewise, a complete test of the build system is accomplished with 'make
 distcheck' which exercises a complete build sequence from creating a
@@ -544,14 +585,26 @@ GitHub.
 
 The Hamlib project accepts contributions on the "honor system".  It is implied
 that contributions are the original works of their respective authors and
-offered under the license terms of the GPL 2.0 or LGPL 2.1.  Use of LLM
-generated code breaks this model.  The contributors of such code cannot claim it
-as their own original work.
+offered under the license terms of the GPL 2.0 or LGPL 2.1.  The Project's
+original stance was that use of LLM generated code breaks this model and that
+contributors of such code cannot claim it as their own original work.  However,
+recent contributions have clearly disclosed the use of LLMs such as Claude or
+security LLMs to assist with development of code contributed to Hamlib and this
+code has been reviewed, accepted, and committed to the repository.
+
+Consensus from discussions by Hamlib contributors have leaned toward regarding
+LLMs as a tool much like other tools used to aid development.  That said, LLMs
+have the appearance of being able to offer complete code contributions but this
+is often not the case.  Such code needs to be carefully examined and tested.
+All code contributions are reviewed by the core Hamlib team and many other
+contributors.  We strongly recommend that the use of LLM assistance be
+disclosed in commit messages.
 
 Finally, Hamlib is a hobby project for hobbyists and as such all contributors
 should take pride in having their original work included for the benefit of many
-other radio hobbyists.  Against that backdrop, using LLM generated code seems
-like cheating.
+other radio hobbyists.  Against that backdrop, using LLM generated code needs to
+be carefully considered, however, the project understands that these are tools that
+are available and will be used to assist in improving Hamlib.
 
 
 2. How to add a new backend
@@ -562,19 +615,23 @@ like cheating.
     Version numbers used are in the form YYYYMMDD.N where the .N is
     intended for multiple versions in one day....so typically would be .0
 
-    2.1. mkdir mybackend
-         Create a new subdir, of the name of the protocol backend.
-         NB: the directory MUST be the same as the backend name.
+    2.1. Create rigs/mybackend, rotators/mybackend, or amplifiers/mybackend
+         for the new protocol family. The directory must have the backend's
+         name.
 
-    2.2. Add <mybackend> to the DIST_SUBDIRS variable in the topdir
-         Makefile.am (not needed for rotators)
+    2.2. Create a local.mk build fragment in the backend directory and include
+         it from the top-level Makefile.am. Use another backend's fragment as
+         a template. Keep source, header, and documentation paths relative to
+         the source root, and give helper variables backend-specific names.
 
-    2.3. Add the backend name to the BACKEND_LIST variable (add to
+    2.3. Add the backend directory to RIG_BACKEND_LIST (add to
          ROT_BACKEND_LIST for a new rotor backend or to AMP_BACKEND_LIST for
          a new amplifier) in configure.ac.
 
-    2.4. Add "mybackend/Makefile" in the AC_CONFIG_FILES macro at the bottom
-         of configure.ac.
+    2.4. Append the backend library to noinst_LTLIBRARIES in its fragment.
+         Optional backends must condition library membership while retaining
+         source and distribution metadata when disabled. The fragment replaces
+         a separate backend Makefile; do not add an AC_CONFIG_FILES entry.
 
     2.5. Add DEFINE_INITRIG_BACKEND(mybackend); to the end of the existing list
          in src/register.c or, for a new rotor backend, add
@@ -590,14 +647,16 @@ like cheating.
     2.7. Add the new backend to include/hamlib/riglist.h or include/hamlib/rotlist.h or include/hamlib/amplist.h
          by selecting the next higher backend ID number.
 
-    2.8. Create mybackend/Makefile.am, mybackend.c mybackend.h
-         Use 'dummy' backend as a template.
-         Here are commands for the bourne shell:
+    2.8. Create mybackend.c and mybackend.h. Run ./bootstrap after changing
+         build metadata, then configure an out-of-tree build as usual.
 
-            $ automake mybackend/Makefile
-            $ CONFIG_HEADERS= CONFIG_LINKS= CONFIG_FILES=mybackend/Makefile ./config.status
+         All backend fragments feed one Make scheduler, so make -j4 can
+         compile files from different backends concurrently. Build one backend
+         from the build root using its library path, for example:
 
-         make in topdir to rebuild all
+            $ make -j4 rigs/dummy/libhamlib-dummy.la
+
+         Per-backend Makefiles and make -C rigs/dummy are not supported.
 
     2.9. Commit your work to your local repository. (developer access to
          Hamlib Git required for pushing to the canonical Hamlib repository
@@ -608,7 +667,7 @@ like cheating.
          $ git add mybackend
          $ cd mybackend
          (The following command might not be necessary)
-         $ git add Makefile.am mybackend.c mybackend.h
+         $ git add local.mk mybackend.c mybackend.h
 
          While specifying each file individually as above allows for fine-
          grained control, git offers a wildcard shortcut to add all new files:
@@ -619,7 +678,8 @@ like cheating.
          build process, this command will add them too unless they match a
          pattern in .gitignore.  Always check with 'git status' first!
 
-         $ git commit -m "Initial release" Makefile.am mybackend.c mybackend.h
+         $ git commit -m "feat(backend): add mybackend support" \
+             local.mk mybackend.c mybackend.h
 
          Note: The '-m' switch passes a short message to the Git repository
          upon a commit.  If a longer message is desired, do not use the '-m'
@@ -628,8 +688,8 @@ like cheating.
          composed.
 
     2.10 If you have developer access to the Git repository hosted at Source
-         Forge, you can do the following:
-         $ git push origin
+         Forge or GitHub, you can do the following:
+         $ git push origin master
 
          Your changes will now be available to others.
 
@@ -642,18 +702,18 @@ like cheating.
     3.2. Locate the existing backend
     3.3. Clone the most similar model in the backend
     3.4. Add the new C file to the _SOURCES variable
-         of the backend's Makefile.am
+         of the backend's local.mk fragment
 
     3.5. Add "extern const struct rig_caps <mymodel>_caps;" to mybackend.h
     3.6. In initrigs_<mybackend> of mybackend.c,
          add "rig_register(&<mymodel>_caps);"
 
-    3.7. Run 'make' if you have dependencies, or the following to regenerate
-         the makefile:
-            $ automake mybackend/Makefile
-            $ CONFIG_HEADERS= CONFIG_LINKS= CONFIG_FILES=mybackend/Makefile ./config.status
+    3.6a Add RIG_NODEL_XXXXXX to bindings/python/test_Hamlib_class.py (do observe
+         this file is maintained in ASCII alphabetical order)
 
-            Run 'make' in topdir to rebuild all.
+    3.7. Run ./bootstrap after changing the fragment, then rebuild from the
+         configured build root with make -j4. To build only the backend, use
+         its library path as shown in Section 2.8.
 
     3.8. Commit your work (once tests are satisfactory):
          $ git add .
@@ -670,7 +730,7 @@ like cheating.
                 needed) as needed for a good description of the commit.
 
                 Assuming your working tree was cloned from the SF.net repository
-                or N0NB's GitHub repository, you can now issue a pull request
+                or the GitHub repository, you can now issue a pull request for
                 inclusion of your new model into Hamlib.
 
 

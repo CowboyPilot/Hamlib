@@ -22,6 +22,8 @@
 //   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "anytone.h"
+#include "idx_builtin.h"
+#include "tones.h"
 
 #define D578_VFO (RIG_VFO_A|RIG_VFO_B)
 #define D578_MODES (RIG_MODE_FM|RIG_MODE_AM)
@@ -34,6 +36,7 @@
 //            locks the radio display to "EXTERNAL CABLE MODE"
 //
 // Usage: rigctl -m 37001 -C commode=1 -s 115200 -r /dev/ttyUSB0
+//        add -C clock_sync=local (or utc) to set the radio clock on open
 // ---------------------------------------------------------------------------
 const struct confparams anytone_cfg_params[] =
 {
@@ -41,6 +44,92 @@ const struct confparams anytone_cfg_params[] =
         TOK_COMMODE, "commode", "COM Mode",
         "Enable ADATA/COM MODE for freq/vfo/clock (locks radio display)",
         "0", RIG_CONF_CHECKBUTTON, { }
+    },
+    {
+        TOK_CLOCKSYNC, "clock_sync", "Clock sync",
+        "Set radio clock from host on open: off, local or utc (needs commode=1)",
+        "off", RIG_CONF_STRING, { }
+    },
+    {
+        TOK_CHANWRITE, "chanwrite", "Write channels",
+        "Allow channel writes to a side in channel (memory) mode; they change the stored channel",
+        "0", RIG_CONF_CHECKBUTTON, { }
+    },
+    { RIG_CONF_END, NULL, }
+};
+
+// Speaker routing (commode=1). rigctl: P SPKMODE 2 / P HANDSPK 0
+const struct confparams anytone_ext_parms[] =
+{
+    {
+        TOK_SPKMODE, "SPKMODE", "Speaker mode", "Speaker: 0=Mic 1=Radio 2=Both",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Mic", "Radio", "Both", NULL } } }
+    },
+    {
+        TOK_HANDSPK, "HANDSPK", "Mic speaker band", "Band on mic speaker: 0=Main 1=Sub",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Main", "Sub", NULL } } }
+    },
+    { RIG_CONF_END, NULL, }
+};
+
+// Per-channel (per-VFO) extras, commode=1. rigctl: L VFOA BCL 2, L VFOA SQLMODE 1
+const struct confparams anytone_ext_levels[] =
+{
+    {
+        TOK_BCL, "BCL", "Busy lock", "Busy lock: 0=Off 1=Different CDT 2=Channel free",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Off", "DiffCDT", "ChanFree", NULL } } }
+    },
+    {
+        TOK_TXPROHIBIT, "TXPROHIBIT", "TX prohibit", "Block transmit on this channel",
+        NULL, RIG_CONF_CHECKBUTTON, { }
+    },
+    {
+        TOK_TALKAROUND, "TALKAROUND", "Talk around", "Transmit on the RX frequency",
+        NULL, RIG_CONF_CHECKBUTTON, { }
+    },
+    {
+        TOK_OPTSIG, "OPTSIG", "Optional signal", "0=Off 1=DTMF 2=2Tone 3=5Tone",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Off", "DTMF", "2Tone", "5Tone", NULL } } }
+    },
+    {
+        TOK_SQLMODE, "SQLMODE", "Squelch mode", "0=SQ 1=CDT 2=TON 3=C&T 4=C|T",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "SQ", "CDT", "TON", "C&T", "C|T", NULL } } }
+    },
+    {
+        TOK_CHTYPE, "CHTYPE", "Channel type", "0=Analog 1=Digital 2=A+D TX A 3=A+D TX D",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Analog", "Digital", "A+D_TXA", "A+D_TXD", NULL } } }
+    },
+    {
+        TOK_COLORCODE, "COLORCODE", "Color code", "DMR color code 0-15",
+        NULL, RIG_CONF_INT, { .n = { 0, 15, 1 } }
+    },
+    {
+        TOK_TIMESLOT, "TIMESLOT", "Time slot", "0=TS1 1=TS2",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "TS1", "TS2", NULL } } }
+    },
+    {
+        TOK_RADIOID, "RADIOID", "Radio ID", "Index into the radio's Radio ID list (0 = first)",
+        NULL, RIG_CONF_INT, { .n = { 0, 249, 1 } }
+    },
+    {
+        TOK_RXGROUP, "RXGROUP", "RX group list", "Index of the RX group list (read only)",
+        NULL, RIG_CONF_INT, { .n = { 0, 255, 1 } }
+    },
+    {
+        TOK_CHNAME, "CHNAME", "Channel name", "Name of the channel shown on the side (read only)",
+        NULL, RIG_CONF_STRING, { }
+    },
+    {
+        TOK_VFOMODE, "VFOMODE", "VFO/channel mode", "Side mode: 0=Channel (memory) 1=VFO",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Channel", "VFO", NULL } } }
+    },
+    {
+        TOK_ENCTYPE, "ENCTYPE", "Encrypt type", "DMR encryption type: 0=AES 1=ARC4",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "AES", "ARC4", NULL } } }
+    },
+    {
+        TOK_ENCRYPT, "ENCRYPT", "Digi encrypt", "DMR encryption key index for the current type, 0=off",
+        NULL, RIG_CONF_INT, { .n = { 0, 255, 1 } }
     },
     { RIG_CONF_END, NULL, }
 };
@@ -61,7 +150,7 @@ struct rig_caps anytone_d578_caps =
     .status             =  RIG_STATUS_BETA,
     .rig_type           =  RIG_TYPE_TRANSCEIVER,
     .ptt_type           =  RIG_PTT_RIG,
-    .dcd_type           =  RIG_DCD_NONE,
+    .dcd_type           =  RIG_DCD_RIG,
     .port_type          =  RIG_PORT_SERIAL,
     .serial_rate_min    =  115200,
     .serial_rate_max    =  115200,
@@ -74,11 +163,22 @@ struct rig_caps anytone_d578_caps =
     .timeout            =  1000,
     .retry              =  3,
 
-    .level_gran         =  {},
+    .has_get_func       =  RIG_FUNC_REV,
+    .has_set_func       =  RIG_FUNC_REV,
+    .has_get_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL | RIG_LEVEL_RFPOWER,
+    .has_set_level      =  RIG_LEVEL_AF | RIG_LEVEL_SQL | RIG_LEVEL_RFPOWER,
+    .level_gran         =
+    {
+        [LVL_AF]  = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 8 } },
+        [LVL_SQL] = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 5 } },
+        [LVL_RFPOWER] = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 1.0f / 3 } },
+    },
+    .extparms           =  anytone_ext_parms,
+    .extlevels          =  anytone_ext_levels,
     .parm_gran          =  {},
-    .ctcss_list         =  NULL,
-    .dcs_list           =  NULL,
-    .targetable_vfo     =  RIG_TARGETABLE_NONE,
+    .ctcss_list         =  anytone_ctcss_list,
+    .dcs_list           =  common_dcs_list,
+    .targetable_vfo     =  RIG_TARGETABLE_MEM,
     .transceive         =  0,
 
     .rx_range_list1 =
@@ -87,6 +187,13 @@ struct rig_caps anytone_d578_caps =
         { MHz(222), MHz(225), D578_MODES, -1, -1, D578_VFO },
         { MHz(420), MHz(450), D578_MODES, -1, -1, D578_VFO },
         RIG_FRNG_END,
+    },
+
+    .filters =
+    {
+        { RIG_MODE_FM, kHz(25) },
+        { RIG_MODE_FM, kHz(12.5) },
+        RIG_FLT_END,
     },
 
     .tx_range_list1 =
@@ -114,6 +221,35 @@ struct rig_caps anytone_d578_caps =
 
     .set_freq           =  anytone_set_freq,
     .get_freq           =  anytone_get_freq,
+
+    .set_mode           =  anytone_set_mode,
+    .get_mode           =  anytone_get_mode,
+    .set_rptr_shift     =  anytone_set_rptr_shift,
+    .get_rptr_shift     =  anytone_get_rptr_shift,
+    .set_rptr_offs      =  anytone_set_rptr_offs,
+    .get_rptr_offs      =  anytone_get_rptr_offs,
+    .set_ctcss_tone     =  anytone_set_ctcss_tone,
+    .get_ctcss_tone     =  anytone_get_ctcss_tone,
+
+    .set_ctcss_sql      =  anytone_set_ctcss_sql,
+    .get_ctcss_sql      =  anytone_get_ctcss_sql,
+    .set_dcs_code       =  anytone_set_dcs_code,
+    .get_dcs_code       =  anytone_get_dcs_code,
+    .set_dcs_sql        =  anytone_set_dcs_sql,
+    .get_dcs_sql        =  anytone_get_dcs_sql,
+    .set_func           =  anytone_set_func,
+    .get_func           =  anytone_get_func,
+    .set_ext_level      =  anytone_set_ext_level,
+    .get_ext_level      =  anytone_get_ext_level,
+
+    .set_level          =  anytone_set_level,
+    .get_level          =  anytone_get_level,
+    .set_ext_parm       =  anytone_set_ext_parm,
+    .get_ext_parm       =  anytone_get_ext_parm,
+    .get_dcd            =  anytone_get_dcd,
+
+    .set_mem            =  anytone_set_mem,
+    .get_mem            =  anytone_get_mem,
 
     .set_clock          =  anytone_set_clock,
     .get_clock          =  anytone_get_clock,

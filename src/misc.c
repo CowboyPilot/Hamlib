@@ -68,6 +68,7 @@
 #ifdef __APPLE__
 
 #include <time.h>
+#include <mach/mach_time.h>
 
 #if !defined(CLOCK_REALTIME) && !defined(CLOCK_MONOTONIC)
 //
@@ -81,7 +82,6 @@
 typedef int clockid_t;
 
 #include <sys/time.h>
-#include <mach/mach_time.h>
 
 static int clock_gettime(clockid_t clock_id, struct timespec *tp)
 {
@@ -298,7 +298,14 @@ size_t HAMLIB_API to_hex(size_t source_length, const unsigned char *source_data,
     const unsigned char *source = source_data;
     char *dest = dest_data;
 
-    if (source_length == 0 || dest_length == 0)
+    if (dest_length == 0)
+    {
+        return 0;
+    }
+
+    dest_data[0] = '\0';
+
+    if (source_length == 0)
     {
         return 0;
     }
@@ -2031,6 +2038,25 @@ void HAMLIB_API rig_no_restore_ai()
 //! @endcond
 
 
+int64_t rig_monotonic_ms(void)
+{
+#if defined(__APPLE__)
+    mach_timebase_info_data_t timebase;
+    uint64_t ticks = mach_absolute_time();
+
+    mach_timebase_info(&timebase);
+    return (int64_t)((long double) ticks * timebase.numer / timebase.denom
+                     / 1000000.0L);
+#elif defined(_WIN32)
+    return (int64_t) GetTickCount64();
+#else
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+}
+
 //! @cond Doxygen_Suppress
 double HAMLIB_API elapsed_ms(struct timespec *start, int option)
 {
@@ -2052,7 +2078,7 @@ double HAMLIB_API elapsed_ms(struct timespec *start, int option)
     switch (option)
     {
     case HAMLIB_ELAPSED_GET:
-        if (start->tv_nsec == 0)   // if we haven't done SET yet
+        if (start->tv_sec == 0 && start->tv_nsec == 0)
         {
             clock_gettime(CLOCK_REALTIME, start);
             return 1000 * 1000;
@@ -2086,29 +2112,40 @@ double HAMLIB_API elapsed_ms(struct timespec *start, int option)
 }
 //! @endcond
 
-static char *funcname = "Unknown";
-static int linenum = 0;
-
 #undef vfo_fixup
 vfo_t HAMLIB_API vfo_fixup2a(RIG *rig, vfo_t vfo, split_t split,
                              const char *func, int line)
 {
-    funcname = (char *)func;
-    linenum = (int)line;
-    return vfo_fixup(rig, vfo, split);
+    struct rig_cache_routing_snapshot routing;
+
+    rig_get_cache_routing_snapshot(rig, &routing);
+    return vfo_fixup_from_snapshot(rig, vfo, split, &routing, func, line);
+}
+
+vfo_t HAMLIB_API vfo_fixup_current2a(RIG *rig, vfo_t vfo,
+                                     const char *func, int line)
+{
+    struct rig_cache_routing_snapshot routing;
+
+    rig_get_cache_routing_snapshot(rig, &routing);
+    return vfo_fixup_from_snapshot(rig, vfo, routing.split, &routing,
+                                   func, line);
 }
 
 // we're mapping our VFO here to work with either VFO A/B rigs or Main/Sub
 // Hamlib uses VFO_A  and VFO_B as TX/RX as of 2021-04-13
 // So we map these to Main/Sub as required
 // We need to add some exceptions to this like the ID-5100
-vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
+vfo_t HAMLIB_API vfo_fixup_from_snapshot(
+    RIG *rig, vfo_t vfo, split_t split,
+    const struct rig_cache_routing_snapshot *routing,
+    const char *func, int line)
 {
-    struct rig_state *rs = STATE(rig);
-    vfo_t currvfo = rs->current_vfo;
+    const struct rig_state *rs = STATE(rig);
+    vfo_t currvfo = routing->current_vfo;
 
     rig_debug(RIG_DEBUG_TRACE, "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
-              __func__, funcname, linenum,
+              __func__, func, line,
               rig_strvfo(vfo), rig_strvfo(currvfo), split);
 
     if (rig->caps->rig_model == RIG_MODEL_ID5100
@@ -2119,7 +2156,9 @@ vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
         {
             if (vfo == RIG_VFO_TX || vfo == RIG_VFO_MAIN) { return RIG_VFO_MAIN; }
 
-            return RIG_VFO_SUB;
+            if (vfo == RIG_VFO_OTHER || vfo == RIG_VFO_SUB) { return RIG_VFO_SUB; }
+
+            return vfo;
         }
 
         return vfo; // no change to requested vfo
@@ -2131,7 +2170,7 @@ vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
             vfo = RIG_VFO_MAIN_A;
 
             // only have Main/Sub when in satmode
-            if (CACHE(rig)->satmode) { vfo = RIG_VFO_MAIN; }
+            if (routing->satmode) { vfo = RIG_VFO_MAIN; }
         }
         else if (vfo == RIG_VFO_B && (currvfo == RIG_VFO_MAIN
                                       || currvfo == RIG_VFO_MAIN_A))
@@ -2160,7 +2199,7 @@ vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
 
     if (vfo == RIG_VFO_OTHER)
     {
-        switch (rs->current_vfo)
+        switch (routing->current_vfo)
         {
         case RIG_VFO_A:
             return RIG_VFO_B;
@@ -2184,7 +2223,7 @@ vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
 
     if (vfo == RIG_VFO_RX)
     {
-        vfo = rs->rx_vfo;
+        vfo = routing->rx_vfo;
     }
     else if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN)
     {
@@ -2194,10 +2233,10 @@ vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
     }
     else if (vfo == RIG_VFO_TX)
     {
-        int satmode = CACHE(rig)->satmode;
+        int satmode = routing->satmode;
 
         rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split=%d, vfo==%s tx_vfo=%s\n", __func__,
-                  __LINE__, split, rig_strvfo(vfo), rig_strvfo(rs->tx_vfo));
+                  __LINE__, split, rig_strvfo(vfo), rig_strvfo(routing->tx_vfo));
 
         if (VFO_HAS_MAIN_SUB_ONLY && !split && !satmode && vfo != RIG_VFO_B) { vfo = RIG_VFO_MAIN; }
 
@@ -2223,6 +2262,15 @@ vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
     rig_debug(RIG_DEBUG_TRACE, "%s: final vfo=%s\n", __func__, rig_strvfo(vfo));
 
     return vfo;
+}
+
+vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
+{
+    struct rig_cache_routing_snapshot routing;
+
+    rig_get_cache_routing_snapshot(rig, &routing);
+    return vfo_fixup_from_snapshot(rig, vfo, split, &routing,
+                                   "Unknown", 0);
 }
 
 int HAMLIB_API parse_hoststr(char *hoststr, int hoststr_len, char host[256],
@@ -2356,7 +2404,10 @@ int HAMLIB_API parse_hoststr(char *hoststr, int hoststr_len, char host[256],
  */
 int HAMLIB_API rig_flush_force(hamlib_port_t *port, int flush_async_data)
 {
-    if (port->type.rig == RIG_PORT_NONE)
+    /* RIG_PORT_CUSTOM: the backend owns its transport (e.g. the Icom network
+     * session's three UDP sockets), so there is nothing here for the core to
+     * flush. */
+    if (port->type.rig == RIG_PORT_NONE || port->type.rig == RIG_PORT_CUSTOM)
     {
         return RIG_OK;
     }
@@ -2948,6 +2999,20 @@ static const struct
     { 0xffffffff, "" },
 };
 
+static struct
+{
+    rig_comm_reason_t reason;
+    const char *str;
+} comm_reason_str[] =
+{
+    { RIG_COMM_REASON_NONE, "NONE" },
+    { RIG_COMM_REASON_PEER_DISCONNECT, "PEER_DISCONNECT" },
+    { RIG_COMM_REASON_LINK_TIMEOUT, "LINK_TIMEOUT" },
+    { RIG_COMM_REASON_SOCKET_ERROR, "SOCKET_ERROR" },
+    { RIG_COMM_REASON_AUTH_FAILED, "AUTH_FAILED" },
+    { 0xffffffff, "" },
+};
+
 /**
  * \brief Convert enum RIG_COMM_STATUS... to alpha string
  * \param status RIG_COMM_STATUS_...
@@ -2960,6 +3025,27 @@ const char *HAMLIB_API rig_strcommstatus(rig_comm_status_t status)
         if (status == comm_status_str[i].status)
         {
             return comm_status_str[i].str;
+        }
+    }
+
+    return "";
+}
+
+/**
+ * \brief Render a communication-status reason as a string
+ * \param reason The reason
+ *
+ * \return the reason's name, or an empty string if it is not a known reason.
+ *
+ * \sa rig_strcommstatus()
+ */
+const char *HAMLIB_API rig_strcommreason(rig_comm_reason_t reason)
+{
+    for (int i = 0; comm_reason_str[i].str[0] != '\0'; i++)
+    {
+        if (reason == comm_reason_str[i].reason)
+        {
+            return comm_reason_str[i].str;
         }
     }
 
@@ -3106,15 +3192,17 @@ const char *rig_get_band_str(RIG *rig, hamlib_band_t band, int which)
                               rig->caps->parm_gran);
         rig_debug(RIG_DEBUG_VERBOSE, "%s: bandlist=%s\n", __func__, bandlist);
         int n = 0;
-        char *p = strchr(bandlist, '(') + 1;
+        char *p = strchr(bandlist, '(');
         const char *token;
 
         if (p == NULL)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: unable to find open paren in '%s'\n", __func__,
                       bandlist);
-            return 0;
+            return "BANDGEN";
         }
+
+        p++;
 
         while ((token = strtok_r(p, ",", &p)))
         {
@@ -3152,7 +3240,7 @@ hamlib_band_t rig_get_band(RIG *rig, freq_t freq, int band)
                               rig->caps->parm_gran);
         rig_debug(RIG_DEBUG_VERBOSE, "%s: bandlist=%s\n", __func__, bandlist);
         // e.g. BANDSELECT(BAND160M,BAND80M,BANDUNUSED,BAND40M)
-        char *p = strchr(bandlist, '(') + 1;
+        char *p = strchr(bandlist, '(');
         const char *token;
 
         if (p == NULL)
@@ -3161,6 +3249,8 @@ hamlib_band_t rig_get_band(RIG *rig, freq_t freq, int band)
                       bandlist);
             return 0;
         }
+
+        p++;
 
         int n = 0;
 

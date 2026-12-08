@@ -26,6 +26,8 @@
 
 #include <string.h>
 #include <stdio.h>
+#include "hamlib/rig.h"
+#include "hamlib/port.h"
 
 #include "iofunc.h"
 #include "elecraft.h"
@@ -101,6 +103,12 @@ int elecraft_open(RIG *rig)
     struct rig_state *rs = STATE(rig);
     struct hamlib_port *rp = RIGPORT(rig);
     struct kenwood_priv_data *priv = rs->priv;
+
+    if (rig->caps->rig_model == RIG_MODEL_K4
+            && rp->type.rig == RIG_PORT_NETWORK)
+    {
+        kenwood_k4_reset(rig);
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called, rig version=%s\n", __func__,
               rig->caps->version);
@@ -591,10 +599,28 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
 
 //  FR;FT;TQ; is faster than IF;
 //  Works on K4
+static int parse_binary_response(const char *response, const char *command,
+                                 int *value)
+{
+    if (response[0] != command[0] || response[1] != command[1]
+            || (response[2] != '0' && response[2] != '1')
+            || response[3] != '\0')
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: invalid %s response '%s'\n", __func__,
+                  command, response);
+        return -RIG_EPROTO;
+    }
+
+    *value = response[2] - '0';
+    return RIG_OK;
+}
+
 int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
 {
     int retval;
-    int fr, ft, tq;
+    int fr = 0;
+    int ft = 0;
+    int tq = 0;
     char cmdbuf[10];
     char splitbuf[12];
 
@@ -609,9 +635,11 @@ int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
         RETURNFUNC2(retval);
     }
 
-    if (sscanf(splitbuf, "FR%1d", &fr) != 1)
+    retval = parse_binary_response(splitbuf, "FR", &fr);
+
+    if (retval != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: unable to parse FR '%s'\n", __func__, splitbuf);
+        RETURNFUNC2(retval);
     }
 
     SNPRINTF(cmdbuf, sizeof(cmdbuf), "FT;");
@@ -622,9 +650,11 @@ int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
         RETURNFUNC2(retval);
     }
 
-    if (sscanf(splitbuf, "FT%1d", &ft) != 1)
+    retval = parse_binary_response(splitbuf, "FT", &ft);
+
+    if (retval != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: unable to parse FT '%s'\n", __func__, splitbuf);
+        RETURNFUNC2(retval);
     }
 
 // We can use the TQX; command but we have to check that we have R32 firmware or higher
@@ -651,19 +681,23 @@ int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
         RETURNFUNC2(retval);
     }
 
-    if (sscanf(splitbuf, "TQ%1d", &tq) != 1)
+    retval = parse_binary_response(splitbuf, "TQ", &tq);
+
+    if (retval != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: unable to parse TQ or TQX response of '%s'\n",
-                  __func__, splitbuf);
+        RETURNFUNC2(retval);
     }
 
-    *vfo = STATE(rig)->tx_vfo = RIG_VFO_A;
+    vfo_t tx_vfo = ft ? RIG_VFO_B : RIG_VFO_A;
+    vfo_t rx_vfo = fr ? RIG_VFO_B : RIG_VFO_A;
 
-    if (tq && ft == 1) { *vfo = STATE(rig)->tx_vfo = RIG_VFO_B; }
-    else if (tq && ft == 0) { *vfo = STATE(rig)->tx_vfo = RIG_VFO_A; }
+    *vfo = tq ? tx_vfo : rx_vfo;
+    rig_set_tx_vfo_state(rig, tx_vfo);
 
-    if (!tq && fr == 1) { *vfo = STATE(rig)->rx_vfo = STATE(rig)->tx_vfo = RIG_VFO_B; }
+    if (!tq && fr)
+    {
+        rig_set_rx_vfo_state(rig, rx_vfo);
+    }
 
     RETURNFUNC2(RIG_OK);
 }
-
