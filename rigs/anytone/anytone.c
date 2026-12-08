@@ -1618,6 +1618,8 @@ int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val
 
     int v;
 
+    if (token == TOK_CHNAME) { RETURNFUNC(-RIG_EINVAL); }  // read only
+
     if (token != TOK_VFOMODE && (i < 0 || anytone_chan_ext[i].field == 0))
     {
         RETURNFUNC(-RIG_EINVAL);
@@ -1660,6 +1662,28 @@ int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *va
         if (retval == RIG_OK) { val->i = m; }
 
         RETURNFUNC(retval);
+    }
+
+    if (token == TOK_CHNAME)
+    {
+        // channel name: 16 bytes at rec[0x23], NUL padded
+        int k;
+
+        retval = anytone_chan_get(rig, vfo, rec);
+
+        if (retval != RIG_OK) { RETURNFUNC(retval); }
+
+        for (k = 0; k < ANYTONE_CHNAME_LEN && rec[0x23 + k]; k++)
+        {
+            unsigned char c = rec[0x23 + k];
+            p->chname[k] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+        }
+
+        while (k > 0 && p->chname[k - 1] == ' ') { k--; }
+
+        p->chname[k] = '\0';
+        val->s = p->chname;
+        RETURNFUNC(RIG_OK);
     }
 
     if (i < 0) { RETURNFUNC(-RIG_EINVAL); }

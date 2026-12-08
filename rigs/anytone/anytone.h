@@ -49,6 +49,9 @@
 #define TOK_ENCRYPT TOKEN_BACKEND(16)
 #define TOK_CHANWRITE TOKEN_BACKEND(17)
 #define TOK_VFOMODE TOKEN_BACKEND(18)
+#define TOK_CHNAME TOKEN_BACKEND(19)
+
+#define ANYTONE_CHNAME_LEN 16
 
 // Generic "set setting" command (BT-01 cmd 0x08): 08 <id> <value> + 20 pad bytes.
 // The radio ACKs with 03 08 00 00 0B. IDs below are confirmed on a D578UV
@@ -113,6 +116,7 @@ typedef struct _anytone_priv_data
     long          pending_offs; // Hz, offset set while simplex, 0 = none
     int           clock_sync; // 0=off 1=local 2=utc, applied in open
     int           chanwrite;  // allow writes to a side in channel mode
+    char          chname[ANYTONE_CHNAME_LEN + 1]; // last name read (CHNAME)
     char          buf[64];
     pthread_mutex_t mutex;
     pthread_t     thread_id;
