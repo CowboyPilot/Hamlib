@@ -121,7 +121,7 @@ const struct confparams anytone_ext_levels[] =
     },
     {
         TOK_TXOFFSET, "TXOFFSET", "TX offset", "Signed repeater offset in Hz, 0 = simplex (read only)",
-        NULL, RIG_CONF_INT, { .n = { -100000000, 100000000, 1 } }
+        NULL, RIG_CONF_INT, { .n = { -500000000, 500000000, 10 } }
     },
     {
         TOK_VFOMODE, "VFOMODE", "VFO/channel mode", "Side mode: 0=Channel (memory) 1=VFO",

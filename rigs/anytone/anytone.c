@@ -1826,8 +1826,9 @@ int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *va
 
         if (retval != RIG_OK) { RETURNFUNC(retval); }
 
-        val->i = shift == RIG_RPT_SHIFT_PLUS ? (int)offs
-                 : shift == RIG_RPT_SHIFT_MINUS ? -(int)offs : 0;
+        // RIG_CONF_INT ext levels travel in val.f (rigctl prints val.f)
+        val->f = shift == RIG_RPT_SHIFT_PLUS ? (float)offs
+                 : shift == RIG_RPT_SHIFT_MINUS ? -(float)offs : 0.0f;
         RETURNFUNC(RIG_OK);
     }
 
