@@ -429,7 +429,8 @@ static int anytone_read_settings(RIG *rig, unsigned char *sb, int sb_max)
 // as read-modify-write. Channel writes apply to the main VFO.
 // ---------------------------------------------------------------------------
 #define ANYTONE_REC_HEAD 20
-#define ANYTONE_REC_READ 0x40   // bytes of the record we read
+#define ANYTONE_REC_READ 0x48   // bytes of the record we read
+#define ANYTONE_REC_CHPOS 69    // side's position in the current zone, 0-based
 #define ANYTONE_CH_HEAD   0x03
 #define ANYTONE_CH_TXTONE 0x02
 #define ANYTONE_CH_TXFREQ 0x04  // data: TX freq, big-endian uint32, 10 Hz units
@@ -789,6 +790,138 @@ static int anytone_get_vfomode(RIG *rig, vfo_t vfo, int *mode)
 
     *mode = sb[vfo == RIG_VFO_B ? ANYTONE_SB_VFOMODE_B : ANYTONE_SB_VFOMODE_A] ? 1 : 0;
     return RIG_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Channel select (commode=1), the way the BT-01 keypad does it:
+//   lookup  04 26 66 <n-1 lo> <n-1 hi> 00 -> 04 26 66 <pos hi> <pos lo>,
+//           pos = position in the current zone, FF FF = no such channel
+//   jump    04 2C 01 55 <pos> 01 -> new channel record. It always moves the
+//           main side, so the other side is made main for the jump.
+// The record read back carries the side's zone position at ANYTONE_REC_CHPOS.
+// Channel numbers here are 1-based.
+// ---------------------------------------------------------------------------
+static int anytone_chan_lookup(RIG *rig, int ch, int *pos)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char cmd[6] = { 0x04, 0x26, 0x66, (ch - 1) & 0xff,
+                             ((ch - 1) >> 8) & 0xff, 0x00 };
+    unsigned char reply[16];
+    int n;
+
+    MUTEX_LOCK(&p->mutex);
+    n = anytone_adata_xfer(rig, cmd, sizeof(cmd), reply, sizeof(reply));
+    MUTEX_UNLOCK(&p->mutex);
+
+    if (n < 5 || reply[0] != 0x04 || reply[1] != 0x26 || reply[2] != 0x66)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: bad lookup reply\n", __func__);
+        return n < 0 ? n : -RIG_EPROTO;
+    }
+
+    *pos = (reply[3] << 8) | reply[4];
+    return RIG_OK;
+}
+
+static int anytone_chan_jump(RIG *rig, vfo_t vfo, int pos)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char sub = (vfo == RIG_VFO_B) ? 0x2D : 0x2C;
+    unsigned char cmd[6] = { 0x04, sub, 0x01, 0x55, pos & 0xff, 0x01 };
+    unsigned char r[300];
+    int n;
+
+    MUTEX_LOCK(&p->mutex);
+    n = anytone_adata_xfer(rig, cmd, sizeof(cmd), r, sizeof(r));
+    MUTEX_UNLOCK(&p->mutex);
+
+    if (n < 2 || r[0] != 0x04 || r[1] != sub)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: no reply to channel jump\n", __func__);
+        return n < 0 ? n : -RIG_EPROTO;
+    }
+
+    // let the radio finish loading the channel before the next command
+    hl_usleep(1000 * 1000);
+    return RIG_OK;
+}
+
+int anytone_set_mem(RIG *rig, vfo_t vfo, int ch)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char sb[128];
+    vfo_t main_vfo;
+    int retval, r2, pos;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    if (ch < 1 || ch > 4000) { RETURNFUNC(-RIG_EINVAL); }
+
+    retval = anytone_read_settings(rig, sb, sizeof(sb));
+
+    if (retval != RIG_OK) { RETURNFUNC(retval); }
+
+    main_vfo = sb[ANYTONE_SB_MAINVFO] ? RIG_VFO_B : RIG_VFO_A;
+
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE || vfo == RIG_VFO_MEM)
+    {
+        vfo = main_vfo;
+    }
+
+    if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { RETURNFUNC(-RIG_EINVAL); }
+
+    if (sb[vfo == RIG_VFO_B ? ANYTONE_SB_VFOMODE_B : ANYTONE_SB_VFOMODE_A])
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s is in VFO mode, set VFOMODE 0 first\n",
+                  __func__, rig_strvfo(vfo));
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    retval = anytone_chan_lookup(rig, ch, &pos);
+
+    if (retval != RIG_OK) { RETURNFUNC(retval); }
+
+    if (pos == 0xffff || pos > 0xff)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: no channel %d in the current zone\n",
+                  __func__, ch);
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
+    if (vfo == main_vfo) { RETURNFUNC(anytone_chan_jump(rig, vfo, pos)); }
+
+    retval = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, vfo == RIG_VFO_B);
+
+    if (retval == RIG_OK) { retval = anytone_chan_jump(rig, vfo, pos); }
+
+    r2 = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, main_vfo == RIG_VFO_B);
+    RETURNFUNC(retval != RIG_OK ? retval : r2);
+}
+
+int anytone_get_mem(RIG *rig, vfo_t vfo, int *ch)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char rec[ANYTONE_REC_READ];
+    int retval, vfomode;
+
+    ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
+
+    if (vfo == RIG_VFO_MEM) { vfo = RIG_VFO_CURR; }
+
+    retval = anytone_get_vfomode(rig, vfo, &vfomode);
+
+    if (retval != RIG_OK) { RETURNFUNC(retval); }
+
+    if (vfomode) { RETURNFUNC(-RIG_ENAVAIL); }
+
+    retval = anytone_chan_get(rig, vfo, rec);
+
+    if (retval != RIG_OK) { RETURNFUNC(retval); }
+
+    *ch = rec[ANYTONE_REC_CHPOS] + 1;
+    RETURNFUNC(RIG_OK);
 }
 
 // ---------------------------------------------------------------------------

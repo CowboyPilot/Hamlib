@@ -169,6 +169,9 @@ extern int anytone_get_ext_parm(RIG *rig, hamlib_token_t token, value_t *val);
 
 extern int anytone_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd);
 
+extern int anytone_set_mem(RIG *rig, vfo_t vfo, int ch);
+extern int anytone_get_mem(RIG *rig, vfo_t vfo, int *ch);
+
 extern int anytone_set_clock(RIG *rig, int year, int month, int day,
                              int hour, int min, int sec, double msec,
                              int utc_offset);

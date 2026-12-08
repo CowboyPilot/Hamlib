@@ -178,7 +178,7 @@ struct rig_caps anytone_d578_caps =
     .parm_gran          =  {},
     .ctcss_list         =  anytone_ctcss_list,
     .dcs_list           =  common_dcs_list,
-    .targetable_vfo     =  RIG_TARGETABLE_NONE,
+    .targetable_vfo     =  RIG_TARGETABLE_MEM,
     .transceive         =  0,
 
     .rx_range_list1 =
@@ -247,6 +247,9 @@ struct rig_caps anytone_d578_caps =
     .set_ext_parm       =  anytone_set_ext_parm,
     .get_ext_parm       =  anytone_get_ext_parm,
     .get_dcd            =  anytone_get_dcd,
+
+    .set_mem            =  anytone_set_mem,
+    .get_mem            =  anytone_get_mem,
 
     .set_clock          =  anytone_set_clock,
     .get_clock          =  anytone_get_clock,
