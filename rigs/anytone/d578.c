@@ -50,6 +50,11 @@ const struct confparams anytone_cfg_params[] =
         "Set radio clock from host on open: off, local or utc (needs commode=1)",
         "off", RIG_CONF_STRING, { }
     },
+    {
+        TOK_CHANWRITE, "chanwrite", "Write channels",
+        "Allow channel writes to a side in channel (memory) mode; they change the stored channel",
+        "0", RIG_CONF_CHECKBUTTON, { }
+    },
     { RIG_CONF_END, NULL, }
 };
 

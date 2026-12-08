@@ -673,6 +673,17 @@ static int anytone_chan_set(RIG *rig, vfo_t vfo, enum anytone_chop op,
 
     if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_EINVAL; }
 
+    // In channel (memory) mode the record is a stored channel and the radio
+    // saves the change, so only write it when explicitly allowed.
+    if (!sb[vfo == RIG_VFO_B ? ANYTONE_SB_VFOMODE_B : ANYTONE_SB_VFOMODE_A]
+            && !((anytone_priv_data_t *)STATE(rig)->priv)->chanwrite)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s is in channel mode; a write would change "
+                  "the stored channel (set chanwrite=1 to allow)\n", __func__,
+                  rig_strvfo(vfo));
+        return -RIG_ENAVAIL;
+    }
+
     if (vfo == main_vfo)
     {
         return anytone_chan_apply(rig, vfo, op, arg);
@@ -768,6 +779,10 @@ int anytone_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         rig_debug(RIG_DEBUG_VERBOSE, "%s: commode=%d\n", __func__, p->commode);
         break;
 
+    case TOK_CHANWRITE:
+        p->chanwrite = atoi(val) ? 1 : 0;
+        break;
+
     case TOK_CLOCKSYNC:
         if (strcasecmp(val, "local") == 0 || strcmp(val, "1") == 0) { p->clock_sync = 1; }
         else if (strcasecmp(val, "utc") == 0 || strcmp(val, "2") == 0) { p->clock_sync = 2; }
@@ -793,6 +808,10 @@ int anytone_get_conf(RIG *rig, hamlib_token_t token, char *val)
     {
     case TOK_COMMODE:
         SNPRINTF(val, 128, "%d", p->commode);
+        break;
+
+    case TOK_CHANWRITE:
+        SNPRINTF(val, 128, "%d", p->chanwrite);
         break;
 
     case TOK_CLOCKSYNC:
