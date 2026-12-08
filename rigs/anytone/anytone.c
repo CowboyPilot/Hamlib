@@ -300,7 +300,7 @@ static int anytone_adata_xfer(RIG *rig, const unsigned char *payload, int len,
                               unsigned char *reply, int reply_max)
 {
     hamlib_port_t *rp = RIGPORT(rig);
-    unsigned char frame[64];
+    unsigned char frame[17 + 160];   // header + largest payload (0x57: 145)
     int n;
 
     if (len + 17 > (int)sizeof(frame))
@@ -714,6 +714,81 @@ static int anytone_chan_get(RIG *rig, vfo_t vfo, unsigned char *rec)
     }
 
     return anytone_read_record(rig, vfo, rec);
+}
+
+// Switch a side between channel (memory) mode and VFO mode, the way the
+// BT-01 VFO/MR key does: 57 3D <mode> 00 00 + 140 data bytes (ignored),
+// ACK 03 57. It acts on the main VFO, so the other side is made main for
+// the switch and restored after. mode: 1=VFO 0=channel.
+static int anytone_vfomode_send(RIG *rig, unsigned char mode)
+{
+    anytone_priv_data_t *p = STATE(rig)->priv;
+    unsigned char cmd[145] = { 0x57, 0x3D, mode, 0x00, 0x00 };
+    unsigned char reply[16];
+    int n;
+
+    MUTEX_LOCK(&p->mutex);
+    n = anytone_adata_xfer(rig, cmd, sizeof(cmd), reply, sizeof(reply));
+    MUTEX_UNLOCK(&p->mutex);
+
+    if (n < 2 || reply[0] != 0x03 || reply[1] != 0x57)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: no ACK for VFO/channel switch\n", __func__);
+        return n < 0 ? n : -RIG_EPROTO;
+    }
+
+    // the radio loads the channel/VFO record after the ACK; reads right
+    // away still return the old one
+    hl_usleep(1500 * 1000);
+    return RIG_OK;
+}
+
+static int anytone_set_vfomode(RIG *rig, vfo_t vfo, int mode)
+{
+    unsigned char sb[128];
+    vfo_t main_vfo;
+    int retval, r2;
+
+    retval = anytone_read_settings(rig, sb, sizeof(sb));
+
+    if (retval != RIG_OK) { return retval; }
+
+    main_vfo = sb[ANYTONE_SB_MAINVFO] ? RIG_VFO_B : RIG_VFO_A;
+
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE) { vfo = main_vfo; }
+
+    if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_EINVAL; }
+
+    if (sb[vfo == RIG_VFO_B ? ANYTONE_SB_VFOMODE_B : ANYTONE_SB_VFOMODE_A]
+            == (mode ? 1 : 0))
+    {
+        return RIG_OK;
+    }
+
+    if (vfo == main_vfo) { return anytone_vfomode_send(rig, mode ? 1 : 0); }
+
+    retval = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, vfo == RIG_VFO_B);
+
+    if (retval == RIG_OK) { retval = anytone_vfomode_send(rig, mode ? 1 : 0); }
+
+    r2 = anytone_set_setting(rig, ANYTONE_SET_MAINVFO, main_vfo == RIG_VFO_B);
+    return retval != RIG_OK ? retval : r2;
+}
+
+static int anytone_get_vfomode(RIG *rig, vfo_t vfo, int *mode)
+{
+    unsigned char sb[128];
+    int retval = anytone_read_settings(rig, sb, sizeof(sb));
+
+    if (retval != RIG_OK) { return retval; }
+
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE)
+    {
+        vfo = sb[ANYTONE_SB_MAINVFO] ? RIG_VFO_B : RIG_VFO_A;
+    }
+
+    *mode = sb[vfo == RIG_VFO_B ? ANYTONE_SB_VFOMODE_B : ANYTONE_SB_VFOMODE_A] ? 1 : 0;
+    return RIG_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,9 +1618,16 @@ int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val
 
     int v;
 
-    if (i < 0 || anytone_chan_ext[i].field == 0)
+    if (token != TOK_VFOMODE && (i < 0 || anytone_chan_ext[i].field == 0))
     {
         RETURNFUNC(-RIG_EINVAL);
+    }
+
+    if (token == TOK_VFOMODE)
+    {
+        if (val.i < 0 || val.i > 1) { RETURNFUNC(-RIG_EINVAL); }
+
+        RETURNFUNC(anytone_set_vfomode(rig, vfo, val.i));
     }
 
     v = anytone_chan_ext[i].numeric ? (int)(val.f + 0.5f) : val.i;
@@ -1568,6 +1650,17 @@ int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *va
 
     ENTERFUNC;
     ANYTONE_REQUIRE_COMMODE(p);
+
+    if (token == TOK_VFOMODE)
+    {
+        int m = 0;
+
+        retval = anytone_get_vfomode(rig, vfo, &m);
+
+        if (retval == RIG_OK) { val->i = m; }
+
+        RETURNFUNC(retval);
+    }
 
     if (i < 0) { RETURNFUNC(-RIG_EINVAL); }
 

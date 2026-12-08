@@ -116,6 +116,10 @@ const struct confparams anytone_ext_levels[] =
         NULL, RIG_CONF_INT, { .n = { 0, 255, 1 } }
     },
     {
+        TOK_VFOMODE, "VFOMODE", "VFO/channel mode", "Side mode: 0=Channel (memory) 1=VFO",
+        NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Channel", "VFO", NULL } } }
+    },
+    {
         TOK_ENCTYPE, "ENCTYPE", "Encrypt type", "DMR encryption type: 0=AES 1=ARC4",
         NULL, RIG_CONF_COMBO, { .c = { .combostr = { "AES", "ARC4", NULL } } }
     },

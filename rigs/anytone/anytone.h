@@ -48,6 +48,7 @@
 #define TOK_ENCTYPE TOKEN_BACKEND(15)
 #define TOK_ENCRYPT TOKEN_BACKEND(16)
 #define TOK_CHANWRITE TOKEN_BACKEND(17)
+#define TOK_VFOMODE TOKEN_BACKEND(18)
 
 // Generic "set setting" command (BT-01 cmd 0x08): 08 <id> <value> + 20 pad bytes.
 // The radio ACKs with 03 08 00 00 0B. IDs below are confirmed on a D578UV
