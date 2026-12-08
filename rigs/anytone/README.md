@@ -36,7 +36,7 @@ Unless noted, a command acts on the side given with `--vfo`, otherwise on the ma
 | `V VFOA` / `v` | Select the main side / read it |
 | `F` / `f` | Frequency (side must be in VFO mode, see below) |
 | `M FM 25000` / `m` | Bandwidth: 25000 = wide, 12500 = narrow |
-| `R` / `r`, `O` / `o` | Repeater shift (+ / - / none) and offset |
+| `R` / `r`, `O` / `o` | Repeater shift (+ / - / none) and offset. The radio stores the offset as a TX frequency, so in simplex `O` is held and applied by the next `R +` / `R -`: send `O` first, then `R` |
 | `C` / `c`, `D` / `d` | CTCSS / DCS encode |
 | `\set_ctcss_sql` / `\set_dcs_sql` | CTCSS / DCS decode |
 | `U REV 1` | Reverse |
@@ -54,6 +54,7 @@ Extended levels (`L VFOA NAME value`, `l VFOA NAME`):
 |---|---|
 | `VFOMODE` | 0 = channel (memory) mode, 1 = VFO mode |
 | `CHNAME` | Channel name (read only) |
+| `TXOFFSET` | Signed TX offset in Hz, 0 = simplex (read only). Unlike `r`/`o`, it can read the other side without Hamlib switching the radio's main VFO |
 | `CHTYPE` | 0 analog, 1 digital, 2 A+D TX analog, 3 A+D TX digital |
 | `COLORCODE`, `TIMESLOT`, `RADIOID`, `RXGROUP` | DMR color code 0-15, slot 0/1, Radio ID list index, RX group list (read only) |
 | `ENCTYPE`, `ENCRYPT` | DMR encryption type (0 AES, 1 ARC4) and key index (0 = off) |
