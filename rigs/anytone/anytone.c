@@ -1763,7 +1763,10 @@ int anytone_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t val
 
     int v;
 
-    if (token == TOK_CHNAME) { RETURNFUNC(-RIG_EINVAL); }  // read only
+    if (token == TOK_CHNAME || token == TOK_TXOFFSET)
+    {
+        RETURNFUNC(-RIG_EINVAL);    // read only
+    }
 
     if (token != TOK_VFOMODE && (i < 0 || anytone_chan_ext[i].field == 0))
     {
@@ -1807,6 +1810,25 @@ int anytone_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token, value_t *va
         if (retval == RIG_OK) { val->i = m; }
 
         RETURNFUNC(retval);
+    }
+
+    if (token == TOK_TXOFFSET)
+    {
+        // Signed TX offset in Hz (0 = simplex). Same data as get_rptr_shift
+        // and get_rptr_offs, but as a level it is VFO-targetable, so reading
+        // the other side does not make the frontend switch the radio's VFO.
+        rptr_shift_t shift;
+        shortfreq_t offs;
+
+        retval = anytone_get_rptr_shift(rig, vfo, &shift);
+
+        if (retval == RIG_OK) { retval = anytone_get_rptr_offs(rig, vfo, &offs); }
+
+        if (retval != RIG_OK) { RETURNFUNC(retval); }
+
+        val->i = shift == RIG_RPT_SHIFT_PLUS ? (int)offs
+                 : shift == RIG_RPT_SHIFT_MINUS ? -(int)offs : 0;
+        RETURNFUNC(RIG_OK);
     }
 
     if (token == TOK_CHNAME)

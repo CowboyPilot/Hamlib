@@ -120,6 +120,10 @@ const struct confparams anytone_ext_levels[] =
         NULL, RIG_CONF_STRING, { }
     },
     {
+        TOK_TXOFFSET, "TXOFFSET", "TX offset", "Signed repeater offset in Hz, 0 = simplex (read only)",
+        NULL, RIG_CONF_INT, { .n = { -100000000, 100000000, 1 } }
+    },
+    {
         TOK_VFOMODE, "VFOMODE", "VFO/channel mode", "Side mode: 0=Channel (memory) 1=VFO",
         NULL, RIG_CONF_COMBO, { .c = { .combostr = { "Channel", "VFO", NULL } } }
     },
@@ -178,7 +182,12 @@ struct rig_caps anytone_d578_caps =
     .parm_gran          =  {},
     .ctcss_list         =  anytone_ctcss_list,
     .dcs_list           =  common_dcs_list,
-    .targetable_vfo     =  RIG_TARGETABLE_MEM,
+    // The backend addresses VFO A/B itself (record reads per side; writes
+    // that need the main side switch it internally), so the frontend must
+    // not swap the radio's main VFO around these calls.
+    .targetable_vfo     =  RIG_TARGETABLE_FREQ | RIG_TARGETABLE_MODE |
+                           RIG_TARGETABLE_TONE | RIG_TARGETABLE_FUNC |
+                           RIG_TARGETABLE_LEVEL | RIG_TARGETABLE_MEM,
     .transceive         =  0,
 
     .rx_range_list1 =
