@@ -1352,29 +1352,41 @@ int anytone_set_ext_parm(RIG *rig, hamlib_token_t token, value_t val)
     }
 }
 
+// Read from the radio: 04 09 returns the BT-01-side settings block
+// (BT-01 RAM 0x20007170); speaker mode at reply[37], hand-mic band at [39].
+#define ANYTONE_READ_SETTINGS2 0x09
+#define ANYTONE_S2_SPKMODE     37
+#define ANYTONE_S2_HANDSPK     39
+
 int anytone_get_ext_parm(RIG *rig, hamlib_token_t token, value_t *val)
 {
     anytone_priv_data_t *p = STATE(rig)->priv;
-    int v;
+    unsigned char r[200];
+    int n, off;
 
     ENTERFUNC;
+    ANYTONE_REQUIRE_COMMODE(p);
 
     switch (token)
     {
-    case TOK_SPKMODE: v = p->spkmode; break;
+    case TOK_SPKMODE: off = ANYTONE_S2_SPKMODE; break;
 
-    case TOK_HANDSPK: v = p->handspk; break;
+    case TOK_HANDSPK: off = ANYTONE_S2_HANDSPK; break;
 
     default: RETURNFUNC(-RIG_EINVAL);
     }
 
-    if (v < 0)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: not set yet in this session\n", __func__);
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
+    n = anytone_read_sub(rig, ANYTONE_READ_SETTINGS2, r, sizeof(r));
 
-    val->i = v;
+    if (n < 0) { RETURNFUNC(n); }
+
+    if (n <= off) { RETURNFUNC(-RIG_EPROTO); }
+
+    val->i = r[off];
+
+    if (token == TOK_SPKMODE) { p->spkmode = val->i; }
+    else { p->handspk = val->i; }
+
     RETURNFUNC(RIG_OK);
 }
 
